@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.50"
+VERSIO = "v0.51"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -293,6 +293,9 @@ LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
 # tila: tyhjä = pankin kirjaama, "varaus" = vasta varattu (ei vielä kirjattu)
 VARAUS = "varaus"
 VARAUKSET = DATA / "varaukset.json"
+# Rivit, joista tuonti ei osaa päättää onko kyse uudesta ostoksesta vai pankin
+# kahteen kertaan lähettämästä, sekä käyttäjän aiemmat "sama ostos" -vastaukset.
+EPAILLYT = DATA / "epaillyt.json"
 # Pankkiyhteyden tila on ohjelman havaintoa, ei käyttäjän asetus: milloin
 # tililtä viimeksi saatiin tapahtumia ja mihin asti pankin antama valtuutus on
 # voimassa. Siksi data/-kansiossa eikä config.jsonissa, jota käyttäjä muokkaa.
@@ -2016,7 +2019,22 @@ def eb_riveiksi(data, kerro=None, varaukset=None):
     ohitetuista, jotta mitään ei tapahdu hiljaa."""
     ulos = []
     ohitetut = Counter()
+    nahdyt = set()
     for tx in data.get("transactions", []) or []:
+        # entry_reference on pankin oma tapahtumatunniste. Sama tunniste, päivä
+        # ja summa kahdesti samassa vastauksessa on sama tapahtuma (sivutus voi
+        # toistaa rivin). reference_number ei kelpaa tähän: se on maksajan
+        # viite, ja samalla viitteellä voi maksaa kahdesti.
+        tunniste = siisti(str(tx.get("entry_reference") or ""))
+        if tunniste:
+            sama = (tunniste, str(tx.get("status") or ""),
+                    str(tx.get("booking_date") or tx.get("transaction_date") or ""),
+                    str((tx.get("transaction_amount") or {}).get("amount")),
+                    str(tx.get("credit_debit_indicator") or ""))
+            if sama in nahdyt:
+                ohitetut["toisto"] += 1
+                continue
+            nahdyt.add(sama)
         try:
             pvm = date.fromisoformat(str(tx.get("booking_date") or tx.get("value_date")
                                          or tx.get("transaction_date")))
@@ -3888,6 +3906,8 @@ def cmd_hae(args):
                              ("kirjautumaton", "vielä kirjautumatonta (tulevat mukaan "
                                                "seuraavassa haussa)"),
                              ("nollasumma", "rauennutta 0,00 € varausta"),
+                             ("toisto", "pankin kahdesti lähettämää tapahtumaa "
+                                        "(sama tunniste, otettu kerran)"),
                              ("muu_valuutta", "muun valuutan kuin euron tapahtumaa "
                                               "— summat luetaan sellaisenaan, tarkista"),
                              ("tulkitsematon", "tapahtumaa joita ei voitu tulkita")):
@@ -3987,12 +4007,139 @@ def tasmaa_varaukset(ledger, saannot, cfg):
     return lisatyt
 
 
+def _rivin_viite(r):
+    """Pankin tapahtumatunniste selitteen lopusta (eb_riveiksi kirjoittaa sen
+    muodossa "viite X"), tai tyhjä. OP:n korttitapahtumissa sitä ei ole."""
+    _, erotin, viite = str(r.get("selite", "") or "").rpartition("viite ")
+    return siisti(viite) if erotin else ""
+
+
+def _vapaa_id(av, varatut):
+    """Ensimmäinen vapaa tunniste avaimelle. Järjestysnumero ei voi olla pelkkä
+    rivien määrä: jos välistä on poistettu rivi, sama tunniste tulisi kahdesti."""
+    n = 1
+    while tee_id(av, n) in varatut:
+        n += 1
+    rid = tee_id(av, n)
+    varatut.add(rid)
+    return rid
+
+
+def erottele_uudet(rivit, kirjatut):
+    """Mitkä yhden tiedoston saman avaimen riveistä ovat uusia?
+
+    rivit: tiedoston rivit, joilla on sama tili, päivä, summa ja saaja.
+    kirjatut: vastaavien jo kirjattujen rivien viitteet (tyhjä = ei viitettä).
+    Palauttaa (uudet, epaillyt).
+
+    Uusia on korkeintaan se määrä, joka ylittää jo kirjatut. Viite ratkaisee,
+    *mitkä* niistä ovat uusia: kaksi eri ihmistä voi maksaa MobilePaylla saman
+    summan samana päivänä, ja ilman viitettä kirjattaisiin helposti väärä
+    maksaja toiseen kertaan. Määrä on silti kattona, koska CSV-tiliotteelta
+    tuodulla rivillä ei ole viitettä, johon pankkihaun riviä voisi verrata.
+
+    Kun viitettä ei ole ja jo kirjatun rivin rinnalle ilmestyy toinen
+    samanlainen, tieto ei riitä: OP lähettää välillä saman korttioston
+    kahdesti, mutta kaksi samanhintaista kahvia on yhtä mahdollinen. Silloin
+    ei arvata vaan kysytään käyttäjältä."""
+    if not kirjatut:
+        return list(rivit), []
+    lisaa = len(rivit) - len(kirjatut)
+    if lisaa <= 0:
+        return [], []
+    tutut = Counter(v for v in kirjatut if v)
+    uusi_viite, epaselvat = [], []
+    for r in rivit:
+        viite = _rivin_viite(r)
+        if viite and tutut[viite] > 0:
+            tutut[viite] -= 1
+        elif viite and viite not in kirjatut:
+            uusi_viite.append(r)
+        else:
+            epaselvat.append(r)
+    uudet = uusi_viite[:lisaa]
+    return uudet, epaselvat[:lisaa - len(uudet)]
+
+
+def lue_epaillyt():
+    """{"avoimet": [rivi, ...], "ohitetut": {avain: määrä}}"""
+    data = {}
+    if EPAILLYT.exists():
+        try:
+            with open(EPAILLYT, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {"avoimet": list(data.get("avoimet") or []),
+            "ohitetut": dict(data.get("ohitetut") or {})}
+
+
+def ratkaise_epailty(tunnus, lisaa):
+    """Käyttäjän vastaus epäiltyyn riviin: lisätään pääkirjaan tai ohitetaan.
+    Ohitus muistetaan, jotta seuraava haku ei kysy samaa uudelleen.
+    Palauttaa virhetekstin tai tyhjän."""
+    ep = lue_epaillyt()
+    rivi = next((x for x in ep["avoimet"] if x.get("tunnus") == tunnus), None)
+    if rivi is None:
+        return "riviä ei löydy — lataa sivu uudelleen"
+    av = avain(rivi["tili"], rivi["pvm"], float(rivi["summa"]), rivi["saaja"])
+    if lisaa:
+        cfg = lue_config()
+        ledger = lue_ledger()
+        kategoria, peruste = luokittele(dict(rivi, summa=float(rivi["summa"])),
+                                        lue_saannot(), cfg.get("omat_ibanit", []))
+        kategoria, _, tarkenne = kategoria.partition(":")
+        ledger.append({"id": _vapaa_id(av, {r["id"] for r in ledger}),
+                       "pvm": rivi["pvm"], "tili": rivi["tili"],
+                       "summa": rivi["summa"], "saaja": rivi["saaja"],
+                       "selite": rivi["selite"], "kategoria": kategoria,
+                       "tarkenne": tarkenne.strip().lower(), "peruste": peruste,
+                       "lahde": rivi["lahde"]})
+        kirjoita_ledger(ledger)
+        kirjoita_tarkistettavat(ledger)
+    else:
+        ep["ohitetut"][av] = int(ep["ohitetut"].get(av, 0)) + 1
+    ep["avoimet"] = [x for x in ep["avoimet"] if x.get("tunnus") != tunnus]
+    turvakirjoita_json(EPAILLYT, ep)
+    _raportti_vanheni()
+    return ""
+
+
+def epaillyt_html():
+    """Raportin yläreunan kysymys epäillyistä riveistä. Napit tulevat näkyviin
+    vasta selaa-tilassa: levyllä oleva raportti ei voi tallentaa vastausta."""
+    avoimet = lue_epaillyt()["avoimet"]
+    if not avoimet:
+        return ""
+    e = html.escape
+    rivit = "".join(
+        f'<li>{e(x["pvm"])} · {e(x["saaja"])} · {e(x["summa"].replace(".", ","))} € '
+        f'({e(x["tili"])}) '
+        f'<button hidden class="epnappi" data-tunnus="{e(x["tunnus"])}" '
+        f'data-lisaa="">Sama ostos, ohita</button> '
+        f'<button hidden class="epnappi" data-tunnus="{e(x["tunnus"])}" '
+        f'data-lisaa="1">Eri ostos, lisää</button></li>' for x in avoimet)
+    return ('<div class="huomio">⚠ Pankki lähetti nämä toiseen kertaan. Ostitko '
+            'saman summan kahdesti vai onko kyse samasta ostoksesta? Rivejä ei ole '
+            f'lisätty kirjanpitoon.<ul>{rivit}</ul></div>')
+
+
 def cmd_aja(args):
     cfg = lue_config()
     saannot = lue_saannot()
     ledger = lue_ledger()
     vanhat_varaukset = poista_varaukset(ledger)
-    olemassa = Counter(avain(r["tili"], r["pvm"], float(r["summa"]), r["saaja"]) for r in ledger)
+    # Jo kirjattujen rivien viitteet avaimittain; tämän ajon aiemmista
+    # tiedostoista lisätyt tulevat mukaan sitä mukaa.
+    kirjatut = defaultdict(list)
+    for r in ledger:
+        kirjatut[avain(r["tili"], r["pvm"], float(r["summa"]),
+                       r["saaja"])].append(_rivin_viite(r))
+    varatut_idt = {r["id"] for r in ledger}
+    epaillyt = lue_epaillyt()
+    epailty_nyt = {}
 
     INBOX.mkdir(exist_ok=True)
     ARKISTO.mkdir(exist_ok=True)
@@ -4006,7 +4153,6 @@ def cmd_aja(args):
             return
     alkaen = siisti(cfg.get("alkaen", ""))
     uudet, tarkistettavia, varoitukset = [], 0, []
-    aiemmat = Counter()  # tässä ajossa AIEMMISTA tiedostoista jo lisätyt
     for polku in tiedostot:
         try:
             nimi, rivit, var = parsi_tiedosto(polku, cfg)
@@ -4014,39 +4160,45 @@ def cmd_aja(args):
             print(f"⚠ {e}")
             continue
         varoitukset += var
-        era = Counter()
-        tasta = Counter()
+        ryhmat = defaultdict(list)
         lisatty = rajattu = 0
         for r in rivit:
             if alkaen and r["pvm"].isoformat() < alkaen:
                 rajattu += 1
                 continue
-            av = avain(r["tili"], r["pvm"].isoformat(), r["summa"], r["saaja"])
-            era[av] += 1
+            ryhmat[avain(r["tili"], r["pvm"].isoformat(), r["summa"],
+                         r["saaja"])].append(r)
+        for av, ryhma in ryhmat.items():
             # sama tapahtuma voi esiintyä aidosti monta kertaa samana päivänä:
             # tuodaan vain se määrä, joka ylittää jo kirjatut
-            if era[av] <= olemassa[av] + aiemmat[av]:
-                continue
-            kategoria, peruste = luokittele(r, saannot, cfg.get("omat_ibanit", []))
-            kategoria, _, tarkenne = kategoria.partition(":")
-            tarkenne = tarkenne.strip().lower()
-            if kategoria == "TARKISTA":
-                tarkistettavia += 1
-            uudet.append({
-                "id": tee_id(av, era[av]),
-                "pvm": r["pvm"].isoformat(),
-                "tili": r["tili"],
-                "summa": f"{r['summa']:.2f}",
-                "saaja": r["saaja"],
-                "selite": r["selite"],
-                "kategoria": kategoria,
-                "tarkenne": tarkenne,
-                "peruste": peruste,
-                "lahde": polku.name,
-            })
-            tasta[av] += 1
-            lisatty += 1
-        aiemmat.update(tasta)
+            lisattavat, epaselvat = erottele_uudet(ryhma, kirjatut[av])
+            epaselvat = epaselvat[int(epaillyt["ohitetut"].get(av, 0)):]
+            if len(epaselvat) > len(epailty_nyt.get(av, [])):
+                epailty_nyt[av] = [
+                    {"tunnus": tee_id(av + "#epailty", n), "pvm": r["pvm"].isoformat(),
+                     "tili": r["tili"], "summa": f"{r['summa']:.2f}", "saaja": r["saaja"],
+                     "selite": r["selite"], "lahde": polku.name}
+                    for n, r in enumerate(epaselvat, 1)]
+            for r in lisattavat:
+                kategoria, peruste = luokittele(r, saannot, cfg.get("omat_ibanit", []))
+                kategoria, _, tarkenne = kategoria.partition(":")
+                tarkenne = tarkenne.strip().lower()
+                if kategoria == "TARKISTA":
+                    tarkistettavia += 1
+                uudet.append({
+                    "id": _vapaa_id(av, varatut_idt),
+                    "pvm": r["pvm"].isoformat(),
+                    "tili": r["tili"],
+                    "summa": f"{r['summa']:.2f}",
+                    "saaja": r["saaja"],
+                    "selite": r["selite"],
+                    "kategoria": kategoria,
+                    "tarkenne": tarkenne,
+                    "peruste": peruste,
+                    "lahde": polku.name,
+                })
+                kirjatut[av].append(_rivin_viite(r))
+                lisatty += 1
         raja_info = f" · {rajattu} ennen {alkaen} jätetty pois" if rajattu else ""
         print(f"✓ {polku.name} [{nimi}]: {lisatty} uutta / {len(rivit)} riviä{raja_info}")
         shutil.move(str(polku), ARKISTO / f"{date.today().isoformat()}_{polku.name}")
@@ -4070,6 +4222,15 @@ def cmd_aja(args):
     n_per = taydenna_perusteet(ledger, cfg)
     if n_per:
         print(f"Täydennetty luokitteluperuste {n_per} vanhalle riville.")
+    if epailty_nyt:
+        # Aiemmin kysytyt säilyvät; samasta avaimesta pidetään tuorein kysymys.
+        tuoreet = {x["tunnus"] for rr in epailty_nyt.values() for x in rr}
+        epaillyt["avoimet"] = ([x for x in epaillyt["avoimet"]
+                                if x.get("tunnus") not in tuoreet]
+                               + [x for rr in epailty_nyt.values() for x in rr])
+        turvakirjoita_json(EPAILLYT, epaillyt)
+        print(f"⚠ {len(tuoreet)} riviä näyttää pankin toistamalta eikä niitä lisätty — "
+              "vastaa raportin yläreunassa, onko kyse samasta ostoksesta.")
     n_var = tasmaa_varaukset(ledger, saannot, cfg)
     if n_var or vanhat_varaukset:
         print(f"Odottavia veloituksia {n_var} (edellisestä ajosta poistettu "
@@ -6404,7 +6565,7 @@ def tee_html(cfg, kuukaudet, taulu, tulot, menot, menokat, tulokat, raamit, ledg
     hae_pois = ("" if on_pankkitileja else
                 ' disabled class="pois" title="Yhdistä ensin pankkeihin — '
                 'ilman pankkiyhteyttä ei ole mistä hakea"')
-    huomio = yhteysvaroitus + huomio
+    huomio = yhteysvaroitus + epaillyt_html() + huomio
     varausrivit = [r for r in ledger if r.get("tila") == VARAUS]
     if varausrivit:
         v_summa = sum(-float(r["summa"]) for r in varausrivit)
@@ -6862,6 +7023,20 @@ function soveltaPalautus(rp){
     tr.classList.remove('tallennettu');
   }
 }
+document.addEventListener('click',function(ev){
+  const b=ev.target.closest('.epnappi');
+  if(!b)return;
+  b.closest('li').querySelectorAll('button').forEach(function(x){x.disabled=true;});
+  const vapaa=function(){b.closest('li').querySelectorAll('button').forEach(
+    function(x){x.disabled=false;});};
+  fetch('api/epailty',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({tunnus:b.getAttribute('data-tunnus'),
+                         lisaa:!!b.getAttribute('data-lisaa')})})
+    .then(function(r){return r.json();}).then(function(v){
+      if(!v.ok){vapaa();alert(v.virhe||'virhe');return;}
+      location.reload();
+    }).catch(function(err){vapaa();alert('ei onnistunut: '+err);});
+});
 function vapautaRivi(vid){
   fetch('api/vapauta',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({id:vid})})
@@ -8055,6 +8230,7 @@ window.addEventListener('DOMContentLoaded',function(){
       document.querySelectorAll('.bud-muokkaa,.bud-lisaa').forEach(function(b){
         b.hidden=false;});
       document.querySelectorAll('.tasmnappi').forEach(function(b){b.hidden=false;});
+      document.querySelectorAll('.epnappi').forEach(function(b){b.hidden=false;});
       var nn=document.getElementById('nappi-netto');if(nn)nn.hidden=false;
       valvoPalvelinta();}
   }).catch(function(){
@@ -11126,6 +11302,10 @@ def cmd_selaa(args):
                     kirjoita_ledger(ledger)
                     kirjoita_tarkistettavat(ledger)
                     return self._json({"ok": True, "paivitetty": n})
+                if self.path == "/api/epailty":
+                    virhe = ratkaise_epailty(siisti(str(pyynto.get("tunnus", ""))),
+                                             bool(pyynto.get("lisaa")))
+                    return self._json({"ok": not virhe, "virhe": virhe})
                 if self.path == "/api/muistiinpano":
                     rid = siisti(str(pyynto.get("id", "")))
                     ledger = lue_ledger()

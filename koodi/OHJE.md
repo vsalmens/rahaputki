@@ -343,6 +343,11 @@ tai paina raportin **Hae pankkitapahtumat** -nappia, joka tekee molemmat ja
 päivittää raportin. Nouto on idempotentti: tuplahaku ei koskaan tuota tuplarivejä,
 joten hae mieluummin liikaa kuin liian vähän.
 
+Jos pankki lähettää jo kirjatun oston toiseen kertaan ilman tunnistetta, ohjelma
+ei voi tietää, ostitko saman kahdesti. Silloin riviä ei lisätä, vaan raportin
+yläreunassa kysytään: **Sama ostos, ohita** vai **Eri ostos, lisää**. Vastaus
+muistetaan.
+
 ### Odottavat veloitukset (varaukset)
 
 Kun maksat kortilla, pankki tekee ensin **varauksen** ja kirjaa tapahtuman
