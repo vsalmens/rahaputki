@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.54"
+VERSIO = "v0.55"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -5035,6 +5035,31 @@ def _oly_kauden_rivit(ledger, oly, kausi):
                if loppu == str(kausi.get("loppu"))})
 
 
+def _oly_maksupaiva(r):
+    """Päivä, jona tilisiirto tehtiin, ISO-muodossa.
+
+    Viikonloppuna tehty siirto kirjautuu vasta seuraavana pankkipäivänä, mutta
+    laskun lukijalle maksu on tehty silloin kun se lähti. OP:n arkistointiviite
+    alkaa tekopäivällä. Muissa maksutavoissa (e-lasku, MAKSUPALVELU) viitteen
+    päivä on laskun saapumispäivä, joten niihin tätä ei käytetä.
+
+    Pääkirjan päivään ei kosketa: se on osa rivin tunnistetta, ja muutettuna
+    seuraava haku toisi saman tapahtuman toiseen kertaan."""
+    pvm = str(r.get("pvm", ""))
+    selite = str(r.get("selite", "") or "")
+    m = re.search(r"\bviite (20\d\d)(\d\d)(\d\d)", selite)
+    try:
+        if not m or "TILISIIRTO" not in selite or float(r.get("summa", "")) >= 0:
+            return pvm
+        tehty = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        # Pisin pankkivapaa (pääsiäinen, joulu) on neljä päivää.
+        if 0 < (date.fromisoformat(pvm) - tehty).days <= 4:
+            return tehty.isoformat()
+    except ValueError:
+        pass
+    return pvm
+
+
 def _oly_viimeinen_pvm(ledger):
     """Myöhäisin päivä, johon kausi voi päättyä: tänään, tai sen yli jos pankki
     on jo päivännyt tapahtuman seuraavalle pankkipäivälle."""
@@ -5173,7 +5198,7 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None, maksut_asti=None,
 
     for r in ledger:
         try:
-            p = date.fromisoformat(r.get("pvm", ""))
+            p = date.fromisoformat(_oly_maksupaiva(r))
             s = float(r.get("summa", ""))
         except ValueError:
             continue

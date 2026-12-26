@@ -644,6 +644,8 @@ maksettu. PDF syntyy selaimen tulostuksesta.
 Kausi päättyy oletuksena eiliseen, koska kuluvalle päivälle voi vielä tulla kuluja.
 Jos niitä on jo, ohjelma huomauttaa ja ne voi ottaa mukaan napista. Loppupäivän
 vaihtaminen laskee myös laskun uudelleen; valinta on voimassa saman päivän.
+Viikonloppuna tehty tilisiirto näkyy laskulla tekopäivällään, vaikka pankki kirjaa
+sen vasta maanantaille (tunnistetaan OP:n viitteestä).
 Molemmat päivät ovat mukana: kausi 21.7.–20.10. kattaa ne, ja seuraava alkaa 21.10.
 Summat lukitaan, ja myöhemmin tulevat maksut kuitataan vanhimmasta laskusta alkaen.
 Ilman sulkemista maksu näyttäisi ennakkomaksulta uudelle kaudelle. Jäsenten
