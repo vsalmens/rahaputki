@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.53"
+VERSIO = "v0.54"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -4974,7 +4974,77 @@ def oly_avoin_alku(oly):
     return siisti(str(oly.get("tasattu", "")))
 
 
-def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
+def oly_avoin_loppu(oly):
+    """Avoimen kauden viimeinen päivä: oletuksena eilinen.
+
+    Kuluva päivä on kesken. Jos lasku kattaisi sen, illalla kirjautuva kulu
+    jäisi pois jo lähetetystä laskusta ja tulisi myöhässä seuraavalle.
+    Käyttäjän valitsema päivä on voimassa vain valintapäivän: unohtunut valinta
+    jäädyttäisi muuten näkymän, eivätkä uudet kulut ilmestyisi siihen."""
+    tanaan = date.today()
+    valinta = oly.get("laskun_loppu") or {}
+    if isinstance(valinta, dict) and valinta.get("asetettu") == tanaan.isoformat():
+        try:
+            return date.fromisoformat(str(valinta.get("loppu", "")))
+        except ValueError:
+            pass
+    return tanaan - timedelta(days=1)
+
+
+def _oly_vastineet(ledger, oly):
+    """{rivin id: sen kauden loppu, jonka laskulla se oli vielä varauksena}.
+
+    Pankin odottava veloitus saa kirjautuessaan uuden tunnisteen ja usein uuden
+    päivän. Jos se ehti laskulle odottavana, kirjautunut rivi näyttäisi uudelta
+    kululta ja laskutettaisiin toiseen kertaan. Siksi suljettu kausi muistaa
+    laskuttamansa varaukset, ja kullekin etsitään samalta tililtä sama summa."""
+    varatut = {str(x) for k in _oly_kaudet(oly) for x in (k.get("rivit") or [])}
+    ulos = {}
+    for k in _oly_kaudet(oly):
+        for va in (k.get("varaukset") or []):
+            try:
+                d = date.fromisoformat(str(va["pvm"]))
+                summa = round(float(va["summa"]), 2)
+            except (KeyError, TypeError, ValueError):
+                continue
+            ehdokkaat = []
+            for r in ledger:
+                rid = str(r.get("id", ""))
+                if r.get("tili") != va.get("tili") or rid in varatut or rid in ulos:
+                    continue
+                try:
+                    ero = (date.fromisoformat(r["pvm"]) - d).days
+                    sama = round(float(r["summa"]), 2) == summa
+                except (KeyError, TypeError, ValueError):
+                    continue
+                # Kortin varaus kirjautuu enintään reilussa viikossa. Muutama
+                # päivä taaksepäin: pankki voi kirjata ostopäivälle.
+                if sama and -4 <= ero <= 10:
+                    ehdokkaat.append((r.get("saaja") != va.get("saaja"), abs(ero), rid))
+            # Varaus, joka on yhä pääkirjassa omalla tunnisteellaan, ei ole
+            # vielä kirjautunut: silloin vastinetta ei ole.
+            if ehdokkaat and not any(str(r.get("id")) == str(va.get("id")) for r in ledger):
+                ulos[min(ehdokkaat)[2]] = str(k["loppu"])
+    return ulos
+
+
+def _oly_kauden_rivit(ledger, oly, kausi):
+    """Suljetun kauden laskulla olleet rivit nykyisillä tunnisteillaan."""
+    return ({str(x) for x in (kausi.get("rivit") or [])}
+            | {rid for rid, loppu in _oly_vastineet(ledger, oly).items()
+               if loppu == str(kausi.get("loppu"))})
+
+
+def _oly_viimeinen_pvm(ledger):
+    """Myöhäisin päivä, johon kausi voi päättyä: tänään, tai sen yli jos pankki
+    on jo päivännyt tapahtuman seuraavalle pankkipäivälle."""
+    return max([date.today().isoformat()]
+               + [str(r.get("pvm", "")) for r in ledger
+                  if str(r.get("pvm", "")) <= (date.today() + timedelta(days=7)).isoformat()])
+
+
+def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None, maksut_asti=None,
+                     vain_rivit=None):
     """Kotitalouden reskontra: boksi viikoittain läsnäolijoille, netti tasan,
     palautukset siirtoina jäseneltä pankkiirille, kk-hyvitykset saldosiirtoina.
 
@@ -4983,7 +5053,15 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
     saataviksi, ja jäsenten myöhemmin maksamat suoritukset kuitataan niitä
     vastaan vanhimmasta alkaen — vasta yli menevä osa vaikuttaa avoimeen
     kauteen. Ilman tätä lähetetyn laskun maksu näyttäisi ennakkomaksulta
-    kaudelle, jolla maksajalle ei ole vielä kertynyt kuluja."""
+    kaudelle, jolla maksajalle ei ole vielä kertynyt kuluja.
+
+    maksut_asti: aiempien laskujen maksut kuitataan tähän päivään asti, vaikka
+    kausi päättyisi aiemmin. Tänään tullutta maksua ei saa vaatia uudelleen
+    vain siksi, että lasku kattaa kulut eiliseen.
+
+    vain_rivit: suljetun kauden rivien tunnisteet. Lähetetyllä laskulla on vain
+    ne kulut, jotka siinä olivat sulkiessa: myöhemmin samoille päiville
+    ilmestynyt kulu on seuraavalla laskulla eikä saa näkyä molemmissa."""
     tanaan = tanaan or date.today()
     try:
         alku = date.fromisoformat(str(alku_yli or oly_avoin_alku(oly)))
@@ -4993,7 +5071,11 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
     # Jos jaksoksi valitaan suljettu kausi, se lasketaan uudelleen sellaisenaan
     # — muuten sen omat rivit suodattuisivat pois ja näkymä olisi tyhjä.
     kaudet = [k for k in _oly_kaudet(oly) if str(k["loppu"]) <= alku.isoformat()]
-    suljetut_ridt = {str(x) for k in kaudet for x in (k.get("rivit") or [])}
+    # rid → sen kauden loppu, jonka laskussa rivi oli mukana
+    suljetut_ridt = {str(x): str(k["loppu"]) for k in kaudet
+                     for x in (k.get("rivit") or [])}
+    suljetut_ridt.update({rid: loppu for rid, loppu in _oly_vastineet(ledger, oly).items()
+                          if loppu <= alku.isoformat()})
     try:
         raja = date.fromisoformat(str(kaudet[0]["alku"])) if kaudet else alku
     except ValueError:
@@ -5095,7 +5177,8 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
             s = float(r.get("summa", ""))
         except ValueError:
             continue
-        if p > tanaan or p <= raja:
+        kauden_jalkeen = p > tanaan
+        if p > max(tanaan, maksut_asti or tanaan) or p <= raja:
             continue
         teksti = normalisoi(f"{r.get('saaja', '')} {r.get('selite', '')}")
         tark = siisti(r.get("tarkenne", "")).lower()
@@ -5107,9 +5190,16 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
         on_tasan = (not on_palautus and not on_boksi) and (omassa or tark == "netti")
         if not (on_palautus or on_boksi or on_tasan):
             continue
+        if kauden_jalkeen and not on_palautus:
+            continue
         rid = _rid(r)
-        if rid in suljetut_ridt:
-            continue  # jo laskutettu suljetulla kaudella
+        # Jo laskutettu suljetulla kaudella. Maksu on poikkeus: siitä on voinut
+        # vain osa kuulua sille kaudelle ja loppu kuitata vanhempaa laskua,
+        # joka näyttäisi muuten taas maksamattomalta.
+        if rid in suljetut_ridt and not on_palautus:
+            continue
+        if vain_rivit is not None and not on_palautus and rid not in vain_rivit:
+            continue
         jalki = ""
         if p <= alku:
             # Päivämäärältään suljetulle kaudelle kuuluva rivi, joka ei ollut
@@ -5124,7 +5214,7 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
         if rid in poisjoukko:
             # Suljetulle kaudelle kuuluvaa poissuljettua riviä ei enää listata:
             # se on käsitelty kertaalleen eikä palaa mihinkään laskuun.
-            if p > alku:
+            if p > alku and not kauden_jalkeen:
                 poissuljetut_rivit.append(
                     {"pvm": p.isoformat(), "kuvaus": r.get("saaja", ""), "summa": s,
                      "tyyppi": ("palautus" if on_palautus else
@@ -5149,6 +5239,8 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
                                                            key=lambda x: x[0]):
         jaljella_m = summa_m
         for kt in kausi_tila:
+            if rid_m in suljetut_ridt and kt["loppu"] >= suljetut_ridt[rid_m]:
+                continue
             auki = kt["saatavat"].get(jasen_m, 0.0) - kt["maksettu"].get(jasen_m, 0.0)
             if auki <= 0.005 or jaljella_m <= 0.005:
                 continue
@@ -5157,7 +5249,8 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
             kt["maksut"].append({"pvm": pvm_m.isoformat(), "jasen": jasen_m,
                                  "kuvaus": kuvaus_m, "summa": osa, "rid": rid_m})
             jaljella_m -= osa
-        if jaljella_m <= 0.005 or pvm_m <= alku:
+        if (jaljella_m <= 0.005 or pvm_m <= alku or pvm_m > tanaan
+                or rid_m in suljetut_ridt):
             continue
         maksettu[jasen_m] = maksettu.get(jasen_m, 0.0) + jaljella_m
         if pankkiiri in maksettu:
@@ -5181,7 +5274,7 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
         if p > tanaan or s == 0:
             continue
         kid = _kirjaus_id(k)
-        if kid in suljetut_ridt:
+        if kid in suljetut_ridt or (vain_rivit is not None and kid not in vain_rivit):
             continue
         k_jalki = ""
         if p <= alku:
@@ -5289,6 +5382,10 @@ def oly_sulje_kausi(ledger, oly, loppu, alku=None, laskuta=True):
                          for m, sa, summa in siirrot],
              "rivit": sorted({str(x["rid"]) for x in L["poimitut"] if x.get("rid")}
                              | {str(x["kid"]) for x in L["poimitut"] if x.get("kid")}),
+             "varaukset": [{"id": r["id"], "tili": r["tili"], "pvm": r["pvm"],
+                            "summa": r["summa"], "saaja": r["saaja"]}
+                           for r in ledger if r.get("tila") == VARAUS
+                           and r["id"] in {x.get("rid") for x in L["poimitut"]}],
              "yhteenveto": {"boksi": round(L["boksi_yht"], 2),
                             "tasan": round(L["tasan_yht"], 2),
                             "palautukset": round(L["palautus_yht"], 2),
@@ -5297,6 +5394,7 @@ def oly_sulje_kausi(ledger, oly, loppu, alku=None, laskuta=True):
     oly.setdefault("kaudet", []).append(kausi)
     oly["tasattu"] = kausi["loppu"]
     oly["nayta_alku"] = oly["nayta_loppu"] = ""
+    oly.pop("laskun_loppu", None)
     return kausi
 
 
@@ -5314,6 +5412,7 @@ def oly_avaa_kausi(oly):
     oly["tasattu"] = (str(jaljella[-1]["loppu"]) if jaljella
                       else str(viim.get("alku", "")))
     oly["nayta_alku"] = oly["nayta_loppu"] = ""
+    oly.pop("laskun_loppu", None)
     return viim
 
 
@@ -5553,15 +5652,20 @@ h2,h3{break-after:avoid}tr,.maksukortti{break-inside:avoid}thead{display:table-h
 """
 
 
+def _oly_suljettu(oly, alku, loppu):
+    """Suljettu kausi, jolla on täsmälleen nämä päivät, tai None."""
+    return next((k for k in _oly_kaudet(oly)
+                 if alku and str(k["alku"]) == str(alku)
+                 and str(k["loppu"]) == str(loppu)), None)
+
+
 def _oly_laskutettu_html(L, oly, alku, loppu):
     """Huomautus, jos suljetun kauden laskelma ei enää anna laskutettua summaa.
 
     Lasku piirretään joka ajossa uudelleen, joten sulkemisen jälkeen muutettu
     läsnäolo tai pääkirjan rivi muuttaisi vanhaa laskua kenenkään huomaamatta.
     Laskutetut summat ovat tallessa, ja ne ovat ne jotka pätevät."""
-    kausi = next((k for k in _oly_kaudet(oly)
-                  if alku and str(k["alku"]) == str(alku)
-                  and str(k["loppu"]) == str(loppu)), None)
+    kausi = _oly_suljettu(oly, alku, loppu)
     if not kausi or not (kausi.get("siirrot") or kausi.get("saatavat")):
         return ""
     if kausi.get("siirrot"):
@@ -5599,7 +5703,12 @@ def olympos_erittely_html(ledger, alku=None, loppu=None, alkupaiva=None):
         loppu_d = date.fromisoformat(str(loppu)) if loppu else None
     except ValueError:
         loppu_d = None
-    L = olympos_laskelma(ledger, oly, tanaan=loppu_d, alku_yli=(alku or None))
+    suljettu = _oly_suljettu(oly, alku, loppu) or {}
+    L = olympos_laskelma(ledger, oly, tanaan=loppu_d or oly_avoin_loppu(oly),
+                         alku_yli=(alku or None),
+                         vain_rivit=(_oly_kauden_rivit(ledger, oly, suljettu)
+                                     if suljettu.get("rivit") else None),
+                         maksut_asti=None if loppu_d else date.today())
     alkuteksti = str(alkupaiva or kausi_alku_nayton(L["alku"]))
     vali = _fi_vali(alkuteksti, L["loppu"])
     e = html.escape
@@ -5742,18 +5851,41 @@ def _oly_epailyt(ledger, oly, L):
     return ulos
 
 
+def _oly_jalkeen_html(ledger, oly, L):
+    """Huomautus kuluista, jotka on jo kirjattu kauden viimeisen päivän
+    jälkeen. Ne eivät katoa vaan tulevat seuraavalle laskulle, mutta käyttäjän
+    on nähtävä ne ennen kuin lasku lähtee."""
+    viimeinen = _oly_viimeinen_pvm(ledger)
+    if L["loppu"] >= viimeinen:
+        return ""
+    M = olympos_laskelma(ledger, oly, tanaan=date.fromisoformat(viimeinen))
+    uudet = [x for x in M["poimitut"] if str(x["pvm"]) > L["loppu"]]
+    if not uudet:
+        return ""
+    e = html.escape
+    lista = "".join(
+        f'<li>{_fi_pvm(x["pvm"])} {e(str(x["kuvaus"]))} {_eur2(abs(x["summa"]))} €'
+        + (" (jäsenen maksu)" if x["tyyppi"] == "palautus" else
+           " (hyvitys)" if x["summa"] < 0 else "") + '</li>' for x in uudet)
+    return (f'<div class="huomio">Kausi päättyy {_fi_pvm(L["loppu"])}, mutta sen jälkeen '
+            f'on jo kirjattu:<ul>{lista}</ul>Nämä tulevat seuraavalle laskulle. '
+            f'<button id="ol-tanaan" data-pvm="{max(max(str(x["pvm"]) for x in uudet), date.today().isoformat())}">Ota mukaan tälle '
+            f'laskulle</button></div>')
+
+
 def olympos_osio(ledger, cfg=None):
     """Yhteistalouden työnäkymä siinä järjestyksessä kuin sitä käytetään:
     tilanne, puuttuvien kulujen lisäys, tarkistus, laskutus, asetukset."""
     oly = lue_olympos()
     n_alku = siisti(str(oly.get("nayta_alku", "")))
     n_loppu = siisti(str(oly.get("nayta_loppu", "")))
-    tan = None
     try:
-        tan = date.fromisoformat(n_loppu) if n_loppu else None
+        tan = date.fromisoformat(n_loppu) if n_loppu else oly_avoin_loppu(oly)
     except ValueError:
-        tan = None
-    L = olympos_laskelma(ledger, oly, tanaan=tan, alku_yli=(n_alku or None))
+        tan = oly_avoin_loppu(oly)
+    rajaus = bool(n_alku or n_loppu)
+    L = olympos_laskelma(ledger, oly, tanaan=tan, alku_yli=(n_alku or None),
+                         maksut_asti=None if rajaus else date.today())
     e = html.escape
     eur2 = _eur2
     nimet, lasna = L["nimet"], oly.get("lasna", {})
@@ -5830,7 +5962,7 @@ def olympos_osio(ledger, cfg=None):
         poista = ('<span class="pikkuteksti">laskutettu</span>'
                   if oly_on_laskutettu(oly, kid) else
                   f'<a href="#" class="olpoisto" data-kid="{e(kid)}">poista</a>')
-        tuleva = (' <span class="pikkuteksti">(tulossa, ei vielä mukana)</span>'
+        tuleva = (' <span class="pikkuteksti">(kauden jälkeen, ei mukana tällä laskulla)</span>'
                   if str(k.get("pvm", "")) > L["loppu"] else "")
         (aiemmat if ennen else kt).append(
             f'<tr><td>{_fi_pvm(k.get("pvm", ""))}</td>'
@@ -5852,7 +5984,7 @@ def olympos_osio(ledger, cfg=None):
         f'<label><input type="checkbox" class="ol-osall" value="{e(nm)}" checked> '
         f'{e(nm)}</label>' for nm in nimet)
     lomake = (
-        f'<div class="ol-lomake" id="ol-lomake" data-alku="{e(alku_n)}">'
+        f'<div class="ol-lomake" id="ol-lomake" data-alku="{e(alku_n)}" data-loppu="{e(L["loppu"])}">'
         '<div class="ol-laji"><label><input type="radio" name="ol-laji" value="kulu" checked> '
         'Joku maksoi yhteisen kulun</label>'
         '<label><input type="radio" name="ol-laji" value="hyvitys"> '
@@ -5860,7 +5992,7 @@ def olympos_osio(ledger, cfg=None):
         '<div class="ol-kentat">'
         '<label class="lev">Mitä?<input id="ol-kuvaus" placeholder="esim. puutarhuri"></label>'
         '<label>Summa €<input id="ol-summa" inputmode="decimal" placeholder="0,00"></label>'
-        f'<label>Päivä<input type="date" id="ol-pvm" value="{date.today().isoformat()}"></label>'
+        f'<label>Päivä<input type="date" id="ol-pvm" value="{e(max(L["loppu"], alku_n))}"></label>'
         f'<label><span id="ol-maksajaotsikko">Kuka maksoi?</span>'
         f'<select id="ol-maksaja">{maksaja_optiot}</select></label></div>'
         f'<div class="ol-jako"><span>Jaetaan näiden kesken:</span>{osallistujaruudut}</div>'
@@ -5955,7 +6087,8 @@ def olympos_osio(ledger, cfg=None):
         '<button id="ol-nayta">näytä</button></p>'
         '<p class="pikkuteksti">Vaikuttaa vain tähän näkymään, ei laskuun. '
         'Molemmat päivät ovat mukana.</p></details>')
-    rajattu = ("" if not (n_alku or n_loppu) else
+    jalkeen = "" if rajaus else _oly_jalkeen_html(ledger, oly, L)
+    rajattu = ("" if not rajaus else
                f'<p class="huomio">Katsot rajattua jaksoa {e(vali)}, et koko avointa kautta. '
                f'<button id="ol-nayta-kaikki">Palaa avoimeen kauteen</button></p>')
     n_epaily = (f'<p class="huomio">⚠ {len(epailyt)} poimittua kulua kannattaa tarkistaa '
@@ -5968,7 +6101,7 @@ def olympos_osio(ledger, cfg=None):
     return (
         f'<details id="yhteistalous"><summary><h2 style="display:inline">{e(otsikko)}: '
         f'yhteiset kulut {e(vali)}</h2></summary><div class="pkortti">'
-        f'{rajattu}{n_epaily}'
+        f'{rajattu}{jalkeen}{n_epaily}'
         f'<h3>Tilanne nyt</h3>{_oly_maksukortit(L, oly, vali, laskulla=False)}'
         f'<details class="ol-taitos" open><summary>Mistä summat muodostuvat</summary>'
         f'{_oly_koontitaulu(L, oly)}</details>'
@@ -6002,6 +6135,9 @@ def olympos_osio(ledger, cfg=None):
         f'<input type="date" id="ol-kausi-loppu" value="{e(L["loppu"])}" '
         f'title="viimeinen kauteen kuuluva päivä"> '
         f'<button id="ol-sulje" class="ol-paa">Lasku lähetetty, sulje kausi</button></li></ol>'
+        f'<p class="pikkuteksti">Kausi päättyy oletuksena eiliseen, koska tälle päivälle '
+        f'voi vielä tulla kuluja. Kun vaihdat loppupäivän, summat ja lasku lasketaan '
+        f'uudelleen.</p>'
         f'<p class="pikkuteksti">Sulkemisen jälkeen summat eivät enää muutu, uusi kausi alkaa '
         f'seuraavasta päivästä, ja {e(L["pankkiiri"])}lle tulevat maksut kuitataan laskulle '
         f'itsestään. Myöhässä tulevat kulut siirtyvät seuraavalle laskulle.</p>'
@@ -7247,6 +7383,14 @@ function olLomake(){
   else if(!u.jakajat.length){u.virhe='Valitse v\u00e4hint\u00e4\u00e4n yksi, jonka kesken summa jaetaan.';}
   return u;
 }
+function olLoppu(pvm){
+  if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
+  fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({laskun_loppu:pvm})})
+    .then(function(r){return r.json();}).then(function(v){
+      if(!v.ok){alert(v.virhe||'virhe');return;}
+      paivitaSivu('yhteistalous','kauden loppu vaihdettu \u2713');});
+}
 function olEsikatselu(nayta){
   const p=document.getElementById('ol-esikatselu');
   if(!p)return;
@@ -7263,6 +7407,8 @@ function olEsikatselu(nayta){
   if(s-oma>0.004){m+=t.maksaja+(hyv?' on velkaa muille ':' saa muilta ')+e2(s-oma)+'.';}
   else{m+='T\u00e4m\u00e4 ei muuta kenenk\u00e4\u00e4n saldoa.';}
   const alku=document.getElementById('ol-lomake').getAttribute('data-alku');
+  const loppu=document.getElementById('ol-lomake').getAttribute('data-loppu');
+  if(t.pvm&&t.pvm>loppu){m+=' Huom: p\u00e4iv\u00e4 on kauden j\u00e4lkeen, joten t\u00e4m\u00e4 tulee seuraavalle laskulle.';}
   if(t.pvm&&t.pvm<alku){m+=' Huom: p\u00e4iv\u00e4 on ennen t\u00e4m\u00e4n kauden alkua.';}
   p.textContent=m;
 }
@@ -7711,6 +7857,11 @@ document.addEventListener('change',function(ev){
         paivitaSivu('yhteistalous','tilinumero tallennettu \u2713');});
     return;
   }
+  if(el.id==='ol-kausi-loppu'){
+    // Näppäimillä kirjoitettu vuosi käy välillä muodossa 0002: odotetaan kokonaista.
+    if(el.value>='2000'){olLoppu(el.value);}
+    return;
+  }
   if(el.id==='ol-otsikko'){
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -7910,6 +8061,8 @@ document.addEventListener('click',function(ev){
     olEsikatselu();lom.scrollIntoView({block:'center'});
     document.getElementById('ol-kuvaus').focus();
     return;}
+  if(ev.target.id==='ol-tanaan'){ev.preventDefault();
+    olLoppu(ev.target.getAttribute('data-pvm'));return;}
   if(ev.target.id==='ol-peru'){ev.preventDefault();paivitaSivu('yhteistalous');return;}
   if(ev.target.id==='ol-nayta-kaikki'){ev.preventDefault();
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
@@ -11812,6 +11965,20 @@ def cmd_selaa(args):
                         if kentta in pyynto:
                             oly[kentta] = [siisti(str(x)).lower()
                                            for x in str(pyynto[kentta]).split(",") if siisti(str(x))]
+                    if pyynto.get("laskun_loppu"):
+                        try:
+                            l_d = date.fromisoformat(siisti(str(pyynto["laskun_loppu"])))
+                        except ValueError:
+                            return self._json({"ok": False, "virhe": "päivä ei kelpaa"})
+                        if l_d.isoformat() > _oly_viimeinen_pvm(lue_ledger()):
+                            return self._json({"ok": False, "virhe":
+                                               "kausi ei voi päättyä tulevaisuuteen"})
+                        if l_d.isoformat() <= oly_avoin_alku(oly):
+                            return self._json({"ok": False, "virhe":
+                                               "kausi ei voi päättyä ennen alkuaan"})
+                        oly["laskun_loppu"] = {"loppu": l_d.isoformat(),
+                                               "asetettu": date.today().isoformat()}
+                        oly["nayta_alku"] = oly["nayta_loppu"] = ""
                     if pyynto.get("tili_nimi"):
                         for j in oly.get("jasenet", []):
                             if j.get("nimi") == pyynto["tili_nimi"]:

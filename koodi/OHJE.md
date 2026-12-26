@@ -641,6 +641,9 @@ sitten laskelma ja lopuksi kulut yksitellen. Se kertoo myös, onko edellinen las
 maksettu. PDF syntyy selaimen tulostuksesta.
 
 **Kauden sulkeminen.** Kun lasku on lähetetty, paina *Lasku lähetetty, sulje kausi*.
+Kausi päättyy oletuksena eiliseen, koska kuluvalle päivälle voi vielä tulla kuluja.
+Jos niitä on jo, ohjelma huomauttaa ja ne voi ottaa mukaan napista. Loppupäivän
+vaihtaminen laskee myös laskun uudelleen; valinta on voimassa saman päivän.
 Molemmat päivät ovat mukana: kausi 21.7.–20.10. kattaa ne, ja seuraava alkaa 21.10.
 Summat lukitaan, ja myöhemmin tulevat maksut kuitataan vanhimmasta laskusta alkaen.
 Ilman sulkemista maksu näyttäisi ennakkomaksulta uudelle kaudelle. Jäsenten
