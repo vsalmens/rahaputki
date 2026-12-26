@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.55"
+VERSIO = "v0.56"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -5826,20 +5826,19 @@ def olympos_erittely_html(ledger, alku=None, loppu=None, alkupaiva=None):
               f'{_eur2(x["summa"])} € (saaja {e(pankkiiri)}).</li>' for x in pal]
         o.append('</ul>')
 
-    # Maksaja näkee tästä, että hänen edellinen maksunsa on tullut perille
-    # eikä ole mukana uudessa summassa.
-    if L["kaudet"] and L["kaudet"][-1]["saatavat"]:
-        kt = L["kaudet"][-1]
-        o.append(f'<h2>Edellinen lasku ({e(_fi_vali(kt["alkupaiva"], kt["loppu"]))})</h2><ul>')
-        for nm, summa in sorted(kt["saatavat"].items()):
-            auki = kt["jaljella"].get(nm, 0.0)
+    # Maksettu vanha lasku ei kuulu uudelle: se olisi vain ylimääräistä
+    # luettavaa. Maksamaton näytetään, koska se on mukana summassa ja lukijan
+    # on nähtävä mistä se tulee.
+    for kt in L["kaudet"]:
+        auki_nyt = {nm: a for nm, a in kt["jaljella"].items() if a > 0.005}
+        if not auki_nyt:
+            continue
+        o.append(f'<h2>Maksamatta edelliseltä laskulta '
+                 f'({e(_fi_vali(kt["alkupaiva"], kt["loppu"]))})</h2><ul>')
+        for nm, auki in sorted(auki_nyt.items()):
             pvmt = ", ".join(_fi_pvm(m["pvm"]) for m in kt["maksut"] if m["jasen"] == nm)
-            if auki <= 0.005:
-                tila = f'maksettu {pvmt} ✓'
-            else:
-                tila = (f'maksamatta {_eur2(auki)} €, mukana tämän laskun summassa'
-                        + (f' (osa maksettu {pvmt})' if pvmt else ""))
-            o.append(f'<li>{e(nm)} {_eur2(summa)} €: {tila}</li>')
+            o.append(f'<li>{e(nm)}: {_eur2(auki)} €, mukana tämän laskun summassa'
+                     + (f' (osa maksettu {pvmt})' if pvmt else "") + '</li>')
         o.append('</ul>')
     o.append(f'<p class="pikku" style="margin-top:2rem">Laskettu {_fi_pvm(date.today().isoformat())}. '
              f'Osuudet on pyöristetty sentteihin.</p></body></html>')

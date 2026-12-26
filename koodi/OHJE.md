@@ -637,8 +637,8 @@ menevät nollaan. Aiemmilta laskuilta avoin osa menee aina pankkiirille, jolle s
 laskutettu.
 
 **Lasku** on tehty maksajalle, joka ei tunne ohjelmaa: ensin summa, tili ja viesti,
-sitten laskelma ja lopuksi kulut yksitellen. Se kertoo myös, onko edellinen lasku
-maksettu. PDF syntyy selaimen tulostuksesta.
+sitten laskelma ja lopuksi kulut yksitellen. Edellinen lasku mainitaan vain,
+jos siitä on jotain maksamatta. PDF syntyy selaimen tulostuksesta.
 
 **Kauden sulkeminen.** Kun lasku on lähetetty, paina *Lasku lähetetty, sulje kausi*.
 Kausi päättyy oletuksena eiliseen, koska kuluvalle päivälle voi vielä tulla kuluja.
