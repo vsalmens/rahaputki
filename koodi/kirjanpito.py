@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.51"
+VERSIO = "v0.52"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -4940,15 +4940,6 @@ def oly_siirrot(L):
     return [tuple(r) for r in siirrot]
 
 
-def kausivali(alku_txt, loppu_txt):
-    """Kauden päivät luettavana välinä. Juuri suljetun kauden jälkeen uusi
-    kausi alkaa huomenna, jolloin väli olisi takaperin — silloin kerrotaan
-    vain alkupäivä."""
-    if str(alku_txt) > str(loppu_txt):
-        return f"alkaa {alku_txt}"
-    return f"{alku_txt} → {loppu_txt}"
-
-
 def kauden_alkupaiva(kausi):
     """Kauteen merkitty alkupäivä — se, joka lukee lähetetyssä laskussa.
 
@@ -5201,7 +5192,7 @@ def olympos_laskelma(ledger, oly, tanaan=None, alku_yli=None):
             osuus[nm] += s / max(len(lo), 1)
         poimitut.append({"pvm": str(k.get("pvm", "")), "kuvaus": k.get("kuvaus", ""),
                          "summa": s, "tyyppi": "kirjaus", "jalki": k_jalki, "kid": kid,
-                         "jasen": k.get("maksaja", ""), "jako": ", ".join(lo)})
+                         "jasen": k.get("maksaja", ""), "jakajat": list(lo)})
         mk = k.get("maksaja", "")
         if mk in maksettu:
             maksettu[mk] += s
@@ -5318,16 +5309,277 @@ def oly_avaa_kausi(oly):
     return viim
 
 
+def _eur2(v):
+    """Euromäärä luettavana: 1 234,50. Miinus on oikea miinusmerkki, ja
+    pyöristyksestä syntyvä "-0,00" näytetään nollana."""
+    v = round(float(v), 2) + 0.0
+    return f"{v:,.2f}".replace(",", "\u00a0").replace(".", ",").replace("-", "\u2212")
+
+
+def _fi_pvm(iso, vuosi=True):
+    """2026-10-07 → 7.10.2026 (tai 7.10.). Kelvoton arvo palautuu sellaisenaan."""
+    try:
+        d = date.fromisoformat(str(iso))
+    except ValueError:
+        return str(iso)
+    return f"{d.day}.{d.month}." + (str(d.year) if vuosi else "")
+
+
+def _fi_vali(alku, loppu):
+    """Kauden päivät: 27.10.–26.12.2026. Vuosi toistetaan vain jos se vaihtuu."""
+    if str(alku) > str(loppu):
+        return f"alkaa {_fi_pvm(alku)}"
+    return f"{_fi_pvm(alku, str(alku)[:4] != str(loppu)[:4])}–{_fi_pvm(loppu)}"
+
+
+def _fi_viikko(vk):
+    """2026-W42 → 12.–18.10.2026"""
+    try:
+        ma = date.fromisocalendar(int(vk[:4]), int(vk[6:]), 1)
+    except ValueError:
+        return vk
+    su = ma + timedelta(days=6)
+    if ma.month == su.month:
+        return f"{ma.day}.–{su.day}.{su.month}.{su.year}"
+    return f"{ma.day}.{ma.month}.–{su.day}.{su.month}.{su.year}"
+
+
+def _oly_otsikko(oly):
+    return (siisti(str(oly.get("otsikko", "")))
+            or siisti(str(oly.get("kategoria", ""))) or "Yhteistalous")
+
+
+def _oly_tilit(oly):
+    return {j.get("nimi", ""): siisti(str(j.get("tili", "")))
+            for j in oly.get("jasenet", []) if siisti(str(j.get("tili", "")))}
+
+
+def _oly_tyyppinimi(tyyppi):
+    t = str(tyyppi)
+    return "Muut kulut" if t == "(muu)" else t[:1].upper() + t[1:]
+
+
+def _hyvitys_kk(h, kk):
+    """Montako kuukautta vakiosta kertyy tälle kaudelle."""
+    try:
+        mx = int(h.get("kk_max") or 0)
+    except (TypeError, ValueError):
+        mx = 0
+    return min(kk, mx) if mx > 0 else kk
+
+
+def oly_koonti(L, oly):
+    """Jäsenkohtainen laskelma riveinä, jotka summautuvat maksettavaan.
+
+    Pelkkä osuus − maksanut ei täsmää saldoon, koska kk-vakiot siirtävät
+    saldoa jäseneltä toisille. Lukijan on voitava laskea oma summansa
+    allekkain, joten jokainen saldoon vaikuttava erä on oma rivinsä. Luvut
+    ovat sentteinä ja juuri ne, jotka näytetään; jos pyöristys jättää sentin
+    eron, sekin on rivinä eikä selittämättömänä heittona.
+
+    Palauttaa (rivit, virta): rivit = [(laji, nimi, {jäsen: senttiä}, yht)],
+    virta = {jäsen: senttiä}, positiivinen = maksaa, negatiivinen = saa."""
+    nimet, pankkiiri = L["nimet"], L["pankkiiri"]
+    n = max(len(nimet), 1)
+
+    def snt(d):
+        return {nm: int(round(d.get(nm, 0.0) * 100)) for nm in nimet}
+
+    rivit = []
+    if any(x["tyyppi"] == "boksi" for x in L["poimitut"]):
+        rivit.append(("kulu", "Ruokaboksit", snt(L["boksi_osuus"]), L["boksi_yht"]))
+    for tark, v in sorted(L["jaetut"].items(), key=lambda x: -abs(x[1])):
+        rivit.append(("kulu", _oly_tyyppinimi(tark), snt({nm: v / n for nm in nimet}), v))
+    kirj = [x for x in L["poimitut"] if x["tyyppi"] == "kirjaus"]
+    if kirj:
+        osuus = {nm: 0.0 for nm in nimet}
+        for x in kirj:
+            lo = x["jakajat"]
+            for nm in lo:
+                osuus[nm] += x["summa"] / max(len(lo), 1)
+        rivit.append(("kulu", "Muut kirjatut kulut ja hyvitykset", snt(osuus),
+                      sum(x["summa"] for x in kirj)))
+    for h in oly.get("hyvitykset", []):
+        s = float(h.get("summa_kk", 0) or 0) * _hyvitys_kk(h, L["kk"])
+        ja = h.get("jasenelta", "")
+        if not s or ja not in nimet or n < 2:
+            continue
+        nimi = siisti(str(h.get("kuvaus", ""))) or "kuukausikorvaus"
+        rivit.append(("kulu", f"{nimi[:1].upper() + nimi[1:]} ({ja} korvaa muille)",
+                      snt({nm: s if nm == ja else -s / (n - 1) for nm in nimet}), 0.0))
+    rivit.append(("summa", "Osuus yhteensä",
+                  {nm: sum(r[2][nm] for r in rivit) for nm in nimet},
+                  sum(r[3] for r in rivit)))
+    # Jäsenten kauden aikana pankkiirille maksamat erotetaan kuluista, joita
+    # kukin on maksanut: muuten pankkiirin "maksanut" näyttäisi liian pieneltä.
+    saadut = {nm: 0.0 for nm in nimet}
+    for x in L["poimitut"]:
+        if x["tyyppi"] == "palautus":
+            saadut[x["jasen"]] = saadut.get(x["jasen"], 0.0) + x["summa"]
+            saadut[pankkiiri] = saadut.get(pankkiiri, 0.0) - x["summa"]
+    erat = [("vahennys", "Maksanut itse yhteisiä kuluja",
+             snt({nm: saadut[nm] - L["maksettu"][nm] for nm in nimet}), None)]
+    if any(abs(v) > 0.005 for v in saadut.values()):
+        erat.append(("vahennys", f"Jo maksettu tällä kaudella (saaja {pankkiiri})",
+                     snt({nm: -v for nm, v in saadut.items()}), None))
+    _, vanhat = oly_netto(L)
+    if vanhat:
+        vanha = {nm: vanhat.get(nm, 0.0) for nm in nimet}
+        if pankkiiri in vanha:
+            vanha[pankkiiri] -= sum(vanhat.values())
+        erat.append(("lisays", "Aiemmilta laskuilta maksamatta", snt(vanha), None))
+    virta = {nm: 0 for nm in nimet}
+    for maksaja, saaja, summa, _ in oly_siirrot(L):
+        virta[maksaja] = virta.get(maksaja, 0) + int(round(summa * 100))
+        virta[saaja] = virta.get(saaja, 0) - int(round(summa * 100))
+    ero = {nm: virta[nm] - rivit[-1][2][nm] - sum(r[2][nm] for r in erat)
+           for nm in nimet}
+    if any(ero.values()):
+        erat.append(("lisays", "Pyöristys", ero, None))
+    return rivit + erat, virta
+
+
+def _oly_koontitaulu(L, oly):
+    """Laskelma taulukkona. Sama taulukko raportissa ja laskussa, jotta
+    pankkiiri ja maksaja katsovat varmasti samoja lukuja."""
+    e = html.escape
+    rivit, virta = oly_koonti(L, oly)
+    nimet = L["nimet"]
+    o = ['<table class="koonti"><thead><tr><th></th>'
+         + "".join(f'<th class="num">{e(nm)}</th>' for nm in nimet)
+         + '<th class="num yht">Kaikki yhteensä</th></tr></thead><tbody>']
+    for laji, nimi, arvot, yht in rivit:
+        o.append(f'<tr class="{laji}"><td>{e(nimi)}</td>'
+                 + "".join(f'<td class="num">{_eur2(arvot[nm] / 100) if arvot[nm] else "–"}</td>'
+                           for nm in nimet)
+                 + f'<td class="num yht">{_eur2(yht) if yht else ""}</td></tr>')
+
+    def tulos(c):
+        if not c:
+            return "tasan"
+        return f'<span class="sana">{"maksaa" if c > 0 else "saa"}</span> {_eur2(abs(c) / 100)}'
+
+    o.append('<tr class="tulos"><td>Lopputulos, €</td>'
+             + "".join(f'<td class="num">{tulos(virta[nm])}</td>' for nm in nimet)
+             + '<td class="yht"></td></tr></tbody></table>')
+    return "".join(o)
+
+
+def _oly_maksukortit(L, oly, vali, laskulla=True):
+    """Kuka maksaa, paljonko, kenelle ja millä viestillä — se, mitä maksaja
+    tarvitsee pankkisovelluksessa."""
+    e = html.escape
+    tilit = _oly_tilit(oly)
+    siirrot = oly_siirrot(L)
+    if not siirrot:
+        return '<p class="tasan">Kaikki on tasan. Kenenkään ei tarvitse maksaa mitään.</p>'
+    o = ['<div class="maksukortit">']
+    for maksaja, saaja, summa, vanha in siirrot:
+        tili = tilit.get(saaja, "")
+        puuttuu = ("kysy saajalta" if laskulla else
+                   "puuttuu — lisää se alla kohdassa Asetukset")
+        o.append(f'<div class="maksukortti"><div class="kuka">{e(maksaja)} maksaa</div>'
+                 f'<div class="paljonko">{_eur2(summa)} €</div>'
+                 f'<dl><dt>Saaja</dt><dd>{e(saaja)}</dd>'
+                 f'<dt>Tili</dt><dd>{e(tili) or puuttuu}</dd>'
+                 f'<dt>Viesti</dt><dd>{e(_oly_otsikko(oly))} {e(vali)}</dd></dl>'
+                 + (f'<p class="pikku">Summassa on mukana {_eur2(vanha)} € aiemmilta '
+                    f'laskuilta.</p>' if vanha > 0.005 else "")
+                 + '</div>')
+    o.append('</div>')
+    return "".join(o)
+
+
 def _note_html(x):
     """Käyttäjän oma kuvaus rivin perään erittelyssä. Ilman tätä lasku kertoo
     vain kauppiaan nimen, ja "K-rauta Lanterna 184,75" on puolen vuoden
     päästä arvoitus myös maksajalle."""
     note = siisti(str(x.get("note", "") or ""))
-    return f' <span class="pikku">— {html.escape(note)}</span>' if note else ""
+    osat = f' <span class="pikku">— {html.escape(note)}</span>' if note else ""
+    if x.get("jalki"):
+        osat += (f'<br><span class="pikku">Edelliseltä kaudelta (päättyi '
+                 f'{_fi_pvm(x["jalki"])}): ei ehtinyt silloiselle laskulle.</span>')
+    return osat
+
+
+ERITTELY_TYYLI = """
+*{box-sizing:border-box}
+body{font:14px/1.5 -apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#26241f;
+max-width:52rem;margin:2rem auto;padding:0 1rem}
+h1{font:bold 1.7rem/1.3 Georgia,serif;margin:0}
+h2{font-size:1.15rem;margin:2rem 0 .3rem}
+h3{font-size:1rem;margin:1.3rem 0 .2rem}
+p{margin:.3rem 0 .6rem}
+table{border-collapse:collapse;width:100%}
+td,th{padding:.28rem .5rem;text-align:left;vertical-align:top;border-bottom:1px solid #eee7db}
+th{font-weight:normal;color:#6b665c;font-size:.88em;border-bottom-color:#c9c3b8}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pikku{color:#6b665c;font-size:.88em}
+.alku{color:#6b665c;margin:.2rem 0 0}
+.maksukortit{display:flex;flex-wrap:wrap;gap:.8rem;margin:.6rem 0}
+.maksukortti{flex:1 1 17rem;border:1.5px solid #26241f;border-radius:8px;padding:.8rem 1rem}
+.kuka{font-size:1.05rem}
+.paljonko{font-size:1.9rem;font-weight:bold;line-height:1.25;font-variant-numeric:tabular-nums}
+.maksukortti dl{display:grid;grid-template-columns:auto 1fr;gap:.1rem .7rem;margin:.4rem 0 0}
+.maksukortti dt{color:#6b665c}.maksukortti dd{margin:0}
+.tasan{border:1.5px solid #26241f;border-radius:8px;padding:.8rem 1rem;font-size:1.1rem}
+.koonti th.num{color:#26241f;font-weight:bold;font-size:1em}
+.koonti .yht{color:#6b665c;font-weight:normal!important}
+.koonti tr.summa td{font-weight:bold;border-top:1px solid #26241f}
+.koonti tr.tulos td{font-weight:bold;border-top:2px solid #26241f;border-bottom:2px solid #26241f;
+background:#f7f3ea}
+.koonti .sana{font-weight:normal}
+tr.loppu td{font-weight:bold;border-top:1px solid #26241f}
+.banneri{background-size:cover;background-position:center;border-radius:8px;overflow:hidden;
+margin-bottom:1rem}
+.bannerivarjo{background:linear-gradient(transparent,rgba(0,0,0,.6));padding:5rem 1.2rem 1rem;
+color:#fff}
+.banneri h1{text-shadow:0 1px 4px rgba(0,0,0,.6)}
+.banneri .alku{color:#f0ece4}
+@media (max-width:600px){body{margin:1rem auto;font-size:13px}td,th{padding:.25rem .3rem}
+.koonti .yht{display:none}}
+@media print{@page{margin:14mm}body{margin:0;max-width:none;padding:0;font-size:11.5px}
+h2,h3{break-after:avoid}tr,.maksukortti{break-inside:avoid}thead{display:table-header-group}
+.banneri,.tulos td{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.bannerivarjo{padding-top:3rem}}
+"""
+
+
+def _oly_laskutettu_html(L, oly, alku, loppu):
+    """Huomautus, jos suljetun kauden laskelma ei enää anna laskutettua summaa.
+
+    Lasku piirretään joka ajossa uudelleen, joten sulkemisen jälkeen muutettu
+    läsnäolo tai pääkirjan rivi muuttaisi vanhaa laskua kenenkään huomaamatta.
+    Laskutetut summat ovat tallessa, ja ne ovat ne jotka pätevät."""
+    kausi = next((k for k in _oly_kaudet(oly)
+                  if alku and str(k["alku"]) == str(alku)
+                  and str(k["loppu"]) == str(loppu)), None)
+    if not kausi or not (kausi.get("siirrot") or kausi.get("saatavat")):
+        return ""
+    if kausi.get("siirrot"):
+        vanhat = [(x["maksaja"], x["saaja"], round(float(x["summa"]), 2))
+                  for x in kausi["siirrot"]]
+        nyt = tasausmaksut(L["velka"])
+    else:
+        # Vanhin muoto: tallessa on vain pankkiirille tuleva osa.
+        vanhat = [(nm, L["pankkiiri"], round(float(v), 2))
+                  for nm, v in kausi["saatavat"].items()]
+        nyt = [x for x in tasausmaksut(L["velka"]) if x[1] == L["pankkiiri"]]
+    if sorted(vanhat) == sorted((a, b, round(c, 2)) for a, b, c in nyt):
+        return ""
+    e = html.escape
+    lista = ", ".join(f"{e(a)} {_eur2(c)} € (saaja {e(b)})" for a, b, c in vanhat)
+    return (f'<p class="tasan"><b>Tämä lasku lähetettiin summilla: {lista}.</b> Ne ovat '
+            'voimassa. Tietoja on muutettu lähettämisen jälkeen, joten alla oleva '
+            'laskelma antaa eri summan.</p>')
 
 
 def olympos_erittely_html(ledger, alku=None, loppu=None, alkupaiva=None):
-    """Itsenäinen, tulostusystävällinen erittely (selaimesta: tulosta → PDF).
+    """Itsenäinen, tulostusystävällinen lasku (selaimesta: tulosta → PDF).
+
+    Lukija on maksaja, joka ei tunne ohjelmaa: ensin mitä maksetaan ja minne,
+    sitten miten summa syntyi, lopuksi yksittäiset kulut. Ohjelman sisäisiä
+    sanoja (pankkiiri, tarkenne, saatava) ei käytetä.
 
     Ilman rajausta erittely näyttää avoimen kauden. Suljetulle kaudelle
     annetaan sen omat päivät, jolloin syntyy juuri se lasku joka lähetettiin
@@ -5341,169 +5593,150 @@ def olympos_erittely_html(ledger, alku=None, loppu=None, alkupaiva=None):
         loppu_d = None
     L = olympos_laskelma(ledger, oly, tanaan=loppu_d, alku_yli=(alku or None))
     alkuteksti = str(alkupaiva or kausi_alku_nayton(L["alku"]))
+    vali = _fi_vali(alkuteksti, L["loppu"])
     e = html.escape
-
-    def eur2(v):
-        return f"{v:,.2f}".replace(",", " ").replace(".", ",")
-
-    def viikkovali(vk):
-        try:
-            ma = date.fromisocalendar(int(vk[:4]), int(vk[6:]), 1)
-            su = ma + timedelta(days=6)
-            if ma.month == su.month:
-                return f"{ma.day}.–{su.day}.{su.month}.{su.year}"
-            return f"{ma.day}.{ma.month}.–{su.day}.{su.month}.{su.year}"
-        except ValueError:
-            return vk
-
+    nimet, pankkiiri = L["nimet"], L["pankkiiri"]
+    n = max(len(nimet), 1)
+    otsikko = _oly_otsikko(oly)
     # Valinnainen paikallinen taustakuva: raportit/tausta.(jpg|jpeg|png|webp)
-    tausta = ""
-    for nimi in ("tausta.jpg", "tausta.jpeg", "tausta.png", "tausta.webp"):
-        if (RAPORTIT / nimi).exists():
-            tausta = nimi
-            break
-    otsikko = (siisti(str(oly.get("otsikko", "")))
-               or siisti(str(oly.get("kategoria", ""))) or "Yhteistalous")
+    tausta = next((t for t in ("tausta.jpg", "tausta.jpeg", "tausta.png", "tausta.webp")
+                   if (RAPORTIT / t).exists()), "")
+    ylos = f'<h1>{e(otsikko)}: yhteiset kulut</h1><p class="alku">{e(vali)}</p>'
     if tausta:
-        banneri = (f'<div class="banneri" style="background-image:url(\'{e(tausta)}\')">'
-                   f'<div class="bannerivarjo"><h1>{e(otsikko)}</h1>'
-                   f'<p class="bannerimeta">jaettujen kulujen erittely · '
-                   f'{e(kausivali(alkuteksti, L["loppu"]))}</p>'
-                   f'</div></div>')
-    else:
-        banneri = (f'<h1>{e(otsikko)} — jaettujen kulujen erittely</h1>')
+        ylos = (f'<div class="banneri" style="background-image:url(\'{e(tausta)}\')">'
+                f'<div class="bannerivarjo">{ylos}</div></div>')
     o = ['<!DOCTYPE html><html lang="fi"><head><meta charset="utf-8">',
+         '<meta name="viewport" content="width=device-width,initial-scale=1">',
          f'<title>{e(otsikko)}-erittely {e(alkuteksti)} – {e(L["loppu"])}</title>',
-         '<style>body{font:13px/1.45 Georgia,serif;color:#26241f;max-width:52rem;'
-         'margin:2rem auto;padding:0 1rem}h1{font-size:1.4rem}h2{font-size:1.05rem;'
-         'margin:1.6rem 0 .4rem;border-bottom:1px solid #c9c3b8}table{border-collapse:'
-         'collapse;width:100%}td,th{padding:.18rem .5rem;text-align:left;border-bottom:'
-         '1px solid #eee7db}.num{text-align:right;font-variant-numeric:tabular-nums}'
-         '.pieni{color:#7a7466;font-size:.85em}'
-         '.banneri{background-size:cover;background-position:center;border-radius:8px;'
-         'overflow:hidden;margin-bottom:1rem}.bannerivarjo{background:linear-gradient('
-         'transparent,rgba(0,0,0,.55));padding:5rem 1.2rem 1rem;color:#fff}'
-         '.banneri h1{margin:0;text-shadow:0 1px 4px rgba(0,0,0,.6)}'
-         '.bannerimeta{margin:.2rem 0 0;color:#f0ece4;font-size:.9em}'
-         '@media print{body{margin:0;max-width:none}a{display:none}'
-         '.banneri{-webkit-print-color-adjust:exact;print-color-adjust:exact}}'
-         '</style></head><body>',
-         banneri,
-         f'<p class="pieni">Kausi {e(kausivali(alkuteksti, L["loppu"]))} · jäsenet: '
-         f'{e(", ".join(L["nimet"]))} · pankkiiri: {e(L["pankkiiri"])} · '
-         f'tulostettu {date.today().isoformat()}</p>']
-    o.append('<h2>Saldot</h2><table><tr><th>jäsen</th><th class="num">osuus</th>'
-             '<th class="num">maksanut</th><th class="num">saldo</th></tr>')
-    # Saldo samalla pyöristyksellä kuin toimenpiteet: muuten -714,085 näkyy
-    # -714,09:nä, vaikka maksajat maksavat yhteensä 714,08.
-    saldot = {nm: c / 100 for nm, c in sentteihin(L["velka"]).items()}
-    for nm in L["nimet"]:
-        o.append(f'<tr><td>{e(nm)}</td><td class="num">{eur2(L["osuus"][nm])}</td>'
-                 f'<td class="num">{eur2(L["maksettu"][nm])}</td>'
-                 f'<td class="num"><b>{eur2(saldot[nm])}</b></td></tr>')
-    o.append('</table>')
-    # Toimenpiteet: kuka maksaa pankkiirille ja mihin tiliin (tilit oly.jasenet[].tili)
-    pankkiiri = L["pankkiiri"]
-    tili_map = {}
-    for j in oly.get("jasenet", []):
-        t = siisti(str(j.get("tili", "")))
-        if t:
-            tili_map[j.get("nimi", "")] = t
-    # Aiemmilta laskuilta avoinna oleva kulkee mukana: muuten uusi lasku
-    # näyttäisi pienemmältä kuin mitä maksettavaa oikeasti on.
-    siirrot = oly_siirrot(L)
-    toimet = []
-    for maksaja, saaja, summa, vanha in siirrot:
-        kohde = tili_map.get(saaja, "")
-        kohde_txt = (f' tilille {e(kohde)}' if kohde else
-                     ' <span class="pikku">(tili puuttuu)</span>')
-        vanha_txt = (f' <span class="pikku">(sis. {eur2(vanha)} € aiemmilta '
-                     f'laskuilta)</span>' if vanha > 0.005 else "")
-        toimet.append(f'<li><b>{e(maksaja)}</b> maksaa <b>{eur2(summa)} €</b> '
-                      f'{e(saaja)}lle{kohde_txt}.{vanha_txt}</li>')
-    o.append('<h2>Toimenpiteet</h2>')
-    if toimet:
-        o.append('<ul>' + "".join(toimet) + '</ul>')
-        puuttuu = sorted({saaja for _, saaja, _, _ in siirrot
-                          if saaja not in tili_map})
-        if puuttuu:
-            o.append(f'<p class="pieni">Lisää maksutili '
-                     f'{e(", ".join(puuttuu))}: data/yhteistalous.json → '
-                     f'jasenet[].tili, niin se näkyy tässä.</p>')
-    else:
-        o.append('<p class="pieni">Kaikki tasan — ei siirrettävää.</p>')
+         f'<style>{ERITTELY_TYYLI}</style></head><body>', ylos,
+         '<h2>Maksettavaa</h2>', _oly_laskutettu_html(L, oly, alku, loppu),
+         _oly_maksukortit(L, oly, vali)]
+
+    o.append('<h2>Mistä summa muodostuu</h2>'
+             '<p class="pikku">Lue oma sarakkeesi ylhäältä alas: osuutesi kuluista, '
+             'siitä pois se, minkä olet jo maksanut. Miinus pienentää maksettavaa. '
+             'Kaikki luvut ovat euroja.</p>' + _oly_koontitaulu(L, oly))
+
+    o.append('<h2>Kulut yksitellen</h2>')
+    if not L["poimitut"]:
+        o.append('<p>Kaudella ei ole kuluja.</p>')
+    lasna = oly.get("lasna", {})
     boksit = [x for x in L["poimitut"] if x["tyyppi"] == "boksi"]
     if boksit:
-        o.append(f'<h2>Boksi viikoittain — yht. {eur2(L["boksi_yht"])} €</h2>'
-                 '<table><tr><th>viikko</th><th>pvm</th><th>kuvaus</th>'
-                 '<th>läsnä</th><th class="num">€</th><th class="num">€/osallinen</th></tr>')
-        lasna = oly.get("lasna", {})
+        o.append('<h3>Ruokaboksit</h3><p class="pikku">Jaetaan niiden kesken, jotka olivat '
+                 'paikalla toimitusviikolla. Boksi veloitetaan toimitusta edeltävällä '
+                 'viikolla.</p><table><thead><tr><th>Toimitusviikko</th><th>Veloitettu</th>'
+                 '<th>Jaetaan</th><th class="num">Hinta</th>'
+                 '<th class="num">Kukin maksaa</th></tr></thead><tbody>')
         for x in boksit:
-            lo = [nm for nm in L["nimet"] if lasna.get(x["vk"], {}).get(nm, 1)] or L["nimet"]
-            o.append(f'<tr><td>{e(viikkovali(x["vk"]))}</td>'
-                     f'<td>{e(x["pvm"])}</td><td>{e(str(x["kuvaus"]))}{_note_html(x)}</td>'
-                     f'<td class="pieni">{e(", ".join(lo))}</td>'
-                     f'<td class="num">{eur2(x["summa"])}</td>'
-                     f'<td class="num">{eur2(x["summa"] / len(lo))}</td></tr>')
-        o.append('</table>')
-        o.append('<table style="width:auto;margin-top:.6rem"><tr><th>Yhteensä €</th>'
-                 + "".join(f'<th class="num">{e(nm)}</th>' for nm in L["nimet"])
-                 + '<th class="num">yht.</th></tr><tr><td class="pieni">koko kausi, läsnäolo huomioitu</td>'
-                 + "".join(f'<td class="num"><b>{eur2(L["boksi_osuus"][nm])}</b></td>' for nm in L["nimet"])
-                 + f'<td class="num"><b>{eur2(L["boksi_yht"])}</b></td></tr></table>')
-    if oly.get("hyvitykset"):
-        o.append('<h2>Vakiot (kk-hyvitykset)</h2><table><tr><th>kuvaus</th>'
-                 '<th>jäseneltä</th><th class="num">€/kk</th><th class="num">kk</th>'
-                 '<th class="num">yht.</th></tr>')
-        for h in oly["hyvitykset"]:
-            s_kk = float(h.get("summa_kk", 0) or 0)
-            try:
-                mx = int(h.get("kk_max") or 0)
-            except (TypeError, ValueError):
-                mx = 0
-            kk_h = min(L["kk"], mx) if mx > 0 else L["kk"]
-            o.append(f'<tr><td>{e(str(h.get("kuvaus", "")))}</td>'
-                     f'<td>{e(str(h.get("jasenelta", "")))}</td>'
-                     f'<td class="num">{eur2(s_kk)}</td><td class="num">{kk_h}</td>'
-                     f'<td class="num">{eur2(s_kk * kk_h)}</td></tr>')
-        o.append('</table>')
+            lo = [nm for nm in nimet if lasna.get(x["vk"], {}).get(nm, 1)] or nimet
+            jako = "kaikki" if len(lo) == len(nimet) else ", ".join(lo)
+            o.append(f'<tr><td>{e(_fi_viikko(x["vk"]))}{_note_html(x)}</td>'
+                     f'<td>{_fi_pvm(x["pvm"], False)}</td><td>{e(jako)}</td>'
+                     f'<td class="num">{_eur2(x["summa"])}</td>'
+                     f'<td class="num">{_eur2(x["summa"] / len(lo))}</td></tr>')
+        o.append(f'<tr class="loppu"><td colspan="3">Yhteensä</td>'
+                 f'<td class="num">{_eur2(L["boksi_yht"])}</td><td></td></tr></tbody></table>')
     tasan = [x for x in L["poimitut"] if x["tyyppi"] not in ("boksi", "palautus", "kirjaus")]
     if tasan:
-        o.append(f'<h2>Tasan jaetut — yht. {eur2(L["tasan_yht"])} €</h2>'
-                 '<table><tr><th>pvm</th><th>kuvaus</th><th>tarkenne</th>'
-                 '<th class="num">€</th><th class="num">€/osallinen</th></tr>')
-        n = max(len(L["nimet"]), 1)
-        for x in tasan:
-            o.append(f'<tr><td>{e(str(x["pvm"]))}</td><td>{e(str(x["kuvaus"]))}{_note_html(x)}</td>'
-                     f'<td>{e(str(x["tyyppi"]))}</td><td class="num">{eur2(x["summa"])}</td>'
-                     f'<td class="num">{eur2(x["summa"] / n)}</td></tr>')
-        o.append('</table>')
+        o.append('<h3>Tasan jaettavat kulut</h3><table><thead><tr><th>Kulu</th>'
+                 '<th>Veloitettu</th><th>Laskuttaja</th><th class="num">Hinta</th>'
+                 '<th class="num">Kukin maksaa</th></tr></thead><tbody>')
+        for x in sorted(tasan, key=lambda x: (str(x["tyyppi"]), x["pvm"])):
+            o.append(f'<tr><td>{e(_oly_tyyppinimi(x["tyyppi"]))}</td>'
+                     f'<td>{_fi_pvm(x["pvm"], False)}</td>'
+                     f'<td>{e(str(x["kuvaus"]))}{_note_html(x)}</td>'
+                     f'<td class="num">{_eur2(x["summa"])}</td>'
+                     f'<td class="num">{_eur2(x["summa"] / n)}</td></tr>')
+        o.append(f'<tr class="loppu"><td colspan="3">Yhteensä</td>'
+                 f'<td class="num">{_eur2(L["tasan_yht"])}</td>'
+                 f'<td class="num">{_eur2(L["tasan_yht"] / n)}</td></tr></tbody></table>')
     kirj = [x for x in L["poimitut"] if x["tyyppi"] == "kirjaus"]
     if kirj:
-        o.append('<h2>Käsikirjaukset</h2><table><tr><th>pvm</th><th>kuvaus</th>'
-                 '<th>maksaja</th><th>jaetaan</th><th class="num">€</th>'
-                 '<th class="num">€/osallinen</th></tr>')
+        o.append('<h3>Muut kulut ja hyvitykset</h3><table><thead><tr><th>Mitä</th>'
+                 '<th>Päivä</th><th>Kuka maksoi</th><th>Jaetaan</th>'
+                 '<th class="num">Summa</th><th class="num">Kukin</th></tr></thead><tbody>')
         for x in kirj:
-            jako = str(x.get("jako", ""))
-            m = len([t for t in jako.split(",") if t.strip()]) or 1
-            o.append(f'<tr><td>{e(str(x["pvm"]))}</td><td>{e(str(x["kuvaus"]))}{_note_html(x)}</td>'
-                     f'<td>{e(str(x.get("jasen", "")))}</td><td class="pieni">{e(jako)}</td>'
-                     f'<td class="num">{eur2(x["summa"])}</td>'
-                     f'<td class="num">{eur2(x["summa"] / m)}</td></tr>')
-        o.append('</table>')
+            lo = x["jakajat"]
+            jako = "kaikki" if len(lo) == len(nimet) else ", ".join(lo)
+            kuka = (f'{e(str(x.get("jasen", "")))} maksoi' if x["summa"] > 0
+                    else f'hyvitys, jonka {e(str(x.get("jasen", "")))} sai')
+            o.append(f'<tr><td>{e(str(x["kuvaus"]))}{_note_html(x)}</td>'
+                     f'<td>{_fi_pvm(x["pvm"], False)}</td><td>{kuka}</td><td>{e(jako)}</td>'
+                     f'<td class="num">{_eur2(x["summa"])}</td>'
+                     f'<td class="num">{_eur2(x["summa"] / max(len(lo), 1))}</td></tr>')
+        o.append('</tbody></table>')
+    vakiot = [(h, _hyvitys_kk(h, L["kk"])) for h in oly.get("hyvitykset", [])]
+    vakiot = [(h, kk) for h, kk in vakiot
+              if kk and float(h.get("summa_kk", 0) or 0) and h.get("jasenelta") in nimet]
+    if vakiot and n > 1:
+        o.append('<h3>Kuukausikorvaukset</h3><ul>')
+        for h, kk in vakiot:
+            s_kk = float(h.get("summa_kk", 0) or 0)
+            o.append(f'<li>{e(str(h.get("kuvaus", "")))}: {e(str(h["jasenelta"]))} korvaa '
+                     f'muille {_eur2(s_kk)} €/kk × {kk} kk = {_eur2(s_kk * kk)} €, eli '
+                     f'{_eur2(s_kk * kk / (n - 1))} € kullekin muulle.</li>')
+        o.append('</ul>')
     pal = [x for x in L["poimitut"] if x["tyyppi"] == "palautus"]
     if pal:
-        o.append(f'<h2>Palautukset pankkiirille — yht. {eur2(L["palautus_yht"])} €</h2>'
-                 '<table><tr><th>pvm</th><th>jäsen</th><th>kuvaus</th><th class="num">€</th></tr>')
-        for x in pal:
-            o.append(f'<tr><td>{e(str(x["pvm"]))}</td><td>{e(str(x.get("jasen", "")))}</td>'
-                     f'<td>{e(str(x["kuvaus"]))}{_note_html(x)}</td><td class="num">{eur2(x["summa"])}</td></tr>')
-        o.append('</table>')
-    o.append('</body></html>')
+        o.append('<h3>Tällä kaudella jo maksettu</h3><ul>')
+        o += [f'<li>{e(str(x.get("jasen", "")))} maksoi {_fi_pvm(x["pvm"])} '
+              f'{_eur2(x["summa"])} € (saaja {e(pankkiiri)}).</li>' for x in pal]
+        o.append('</ul>')
+
+    # Maksaja näkee tästä, että hänen edellinen maksunsa on tullut perille
+    # eikä ole mukana uudessa summassa.
+    if L["kaudet"] and L["kaudet"][-1]["saatavat"]:
+        kt = L["kaudet"][-1]
+        o.append(f'<h2>Edellinen lasku ({e(_fi_vali(kt["alkupaiva"], kt["loppu"]))})</h2><ul>')
+        for nm, summa in sorted(kt["saatavat"].items()):
+            auki = kt["jaljella"].get(nm, 0.0)
+            pvmt = ", ".join(_fi_pvm(m["pvm"]) for m in kt["maksut"] if m["jasen"] == nm)
+            if auki <= 0.005:
+                tila = f'maksettu {pvmt} ✓'
+            else:
+                tila = (f'maksamatta {_eur2(auki)} €, mukana tämän laskun summassa'
+                        + (f' (osa maksettu {pvmt})' if pvmt else ""))
+            o.append(f'<li>{e(nm)} {_eur2(summa)} €: {tila}</li>')
+        o.append('</ul>')
+    o.append(f'<p class="pikku" style="margin-top:2rem">Laskettu {_fi_pvm(date.today().isoformat())}. '
+             f'Osuudet on pyöristetty sentteihin.</p></body></html>')
     return "".join(o)
 
 
+def _oly_epailyt(ledger, oly, L):
+    """Rivikohtaiset varoitukset: {rid: teksti}.
+
+    Kaksi virhettä, jotka vääristävät laskun hiljaa: jäsenen maksu, jolta
+    puuttuu tarkenne (se jaettaisiin hyvityksenä kaikille ja vanha lasku jäisi
+    auki), ja jo laskutettu veloitus, joka on tullut pankista toiseen kertaan."""
+    suljetut = {str(x) for k in _oly_kaudet(oly) for x in (k.get("rivit") or [])}
+    laskutetut = {(r["pvm"], round(-float(r["summa"]), 2)) for r in ledger
+                  if r.get("id") in suljetut}
+    rivi = {r["id"]: r for r in ledger}
+    ulos = {}
+    for x in L["poimitut"]:
+        rid = x.get("rid")
+        if not rid or x["tyyppi"] == "palautus":
+            continue
+        if x.get("jalki") and (x["pvm"], round(x["summa"], 2)) in laskutetut:
+            ulos[rid] = ("Saman päivän sama summa on jo edellisellä laskulla. "
+                         "Jos tämä on sama veloitus, sulje rivi pois.")
+        elif x["summa"] < 0:
+            r = rivi.get(rid, {})
+            teksti = normalisoi(f"{r.get('saaja', '')} {r.get('selite', '')}")
+            nm = next((j["nimi"] for j in oly.get("jasenet", [])
+                       if any(h and normalisoi(h) in teksti for h in j.get("haku", []))), "")
+            if nm and L["palautustarkenteet"]:
+                ulos[rid] = (f"Näyttää jäsenen maksulta ({nm}), mutta jaetaan nyt "
+                             f"hyvityksenä kaikille. Anna riville pääkirjassa tarkenne "
+                             f"”{L['palautustarkenteet'][-1]}”.")
+    return ulos
+
+
 def olympos_osio(ledger, cfg=None):
+    """Yhteistalouden työnäkymä siinä järjestyksessä kuin sitä käytetään:
+    tilanne, puuttuvien kulujen lisäys, tarkistus, laskutus, asetukset."""
     oly = lue_olympos()
     n_alku = siisti(str(oly.get("nayta_alku", "")))
     n_loppu = siisti(str(oly.get("nayta_loppu", "")))
@@ -5514,125 +5747,120 @@ def olympos_osio(ledger, cfg=None):
         tan = None
     L = olympos_laskelma(ledger, oly, tanaan=tan, alku_yli=(n_alku or None))
     e = html.escape
-
-    def eur2(v):
-        return f"{v:,.2f}".replace(",", " ").replace(".", ",")
-
-    nimet, pankkiiri, lasna = L["nimet"], L["pankkiiri"], oly.get("lasna", {})
+    eur2 = _eur2
+    nimet, lasna = L["nimet"], oly.get("lasna", {})
+    alku_n = kausi_alku_nayton(L["alku"])
+    vali = _fi_vali(alku_n, L["loppu"])
+    otsikko = _oly_otsikko(oly)
     maksaja_optiot = "".join(f"<option>{e(nm)}</option>" for nm in nimet)
-    rt = ['<table><tr><th>pvm</th><th>kuvaus</th><th>tyyppi</th><th class="num">€</th><th></th></tr>']
+
+    # --- pääkirjasta poimitut rivit
+    epailyt = _oly_epailyt(ledger, oly, L)
+    rt = ['<table><tr><th>Päivä</th><th>Mitä</th><th>Laji</th><th class="num">€</th>'
+          '<th></th></tr>']
     for x in L["poimitut"]:
         if x["tyyppi"] == "palautus" or not x.get("rid"):
             continue
-        merkki = (f' <span class="pikkuteksti" title="päivämäärä osuu jo laskutetulle '
-                  f'kaudelle, joten rivi siirtyy tälle laskulle">↩ myöhässä kaudelta '
-                  f'{e(str(x["jalki"]))}</span>' if x.get("jalki") else "")
+        rid = e(str(x["rid"]))
+        merkki = (f'<br><span class="pikkuteksti">Edelliseltä kaudelta (päättyi '
+                  f'{_fi_pvm(x["jalki"])}), tulee tälle laskulle</span>'
+                  if x.get("jalki") else "")
+        if x["rid"] in epailyt:
+            merkki += f'<br><span class="ol-varoitus">⚠ {e(epailyt[x["rid"]])}</span>'
         note = siisti(str(x.get("note", "") or ""))
+        kuvaus = e(str(x["kuvaus"]))
         # Kuvausta tarjotaan vain nimettömille riveille: ruokaboksi, sähkö ja
         # netti kertovat jo nimessään mitä ovat, eikä joka riville tarvita
         # tyhjää kehotusta. Jo kirjoitettu kuvaus näkyy silti aina.
         if note or str(x["tyyppi"]) == "(muu)":
             note_html = (f'<span class="olnote">{e(note)}</span>' if note else
                          '<span class="olnote tyhja">lisää kuvaus</span>')
-            kuvaus_solu = (f'<td>{e(str(x["kuvaus"]))}<br>'
-                           f'<a href="#" class="olnotemuokkaa" data-rid="{e(str(x["rid"]))}" '
-                           f'data-note="{e(note)}" title="oma kuvaus tälle riville">'
-                           f'{note_html}</a></td>')
-        else:
-            kuvaus_solu = f'<td>{e(str(x["kuvaus"]))}</td>'
-        rt.append(f'<tr><td>{e(str(x["pvm"]))}{merkki}</td>{kuvaus_solu}'
-                  f'<td>{e(str(x["tyyppi"]))}</td><td class="num">{eur2(abs(x["summa"]))}</td>'
-                  f'<td><a href="#" class="olpoissulje" data-rid="{e(str(x["rid"]))}">sulje pois</a></td></tr>')
+            kuvaus += (f'<br><a href="#" class="olnotemuokkaa" data-rid="{rid}" '
+                       f'data-note="{e(note)}" title="näkyy myös laskulla">'
+                       f'{note_html}</a>')
+        laji = "Ruokaboksi" if x["tyyppi"] == "boksi" else _oly_tyyppinimi(x["tyyppi"])
+        rt.append(f'<tr><td>{_fi_pvm(x["pvm"])}</td><td>{kuvaus}{merkki}</td>'
+                  f'<td>{e(laji)}</td><td class="num">{eur2(x["summa"])}</td>'
+                  f'<td><a href="#" class="olpoissulje" data-rid="{rid}">sulje pois</a></td></tr>')
     for x in L.get("poissuljetut_rivit", []):
-        rt.append(f'<tr style="opacity:.5"><td>{e(str(x["pvm"]))}</td>'
-                  f'<td><s>{e(str(x["kuvaus"]))}</s></td><td>{e(str(x["tyyppi"]))}</td>'
+        rt.append(f'<tr class="ol-pois"><td>{_fi_pvm(x["pvm"])}</td>'
+                  f'<td><s>{e(str(x["kuvaus"]))}</s> ei mukana</td><td></td>'
                   f'<td class="num">{eur2(abs(x["summa"]))}</td>'
-                  f'<td><a href="#" class="olotamukaan" data-rid="{e(str(x["rid"]))}">ota mukaan</a></td></tr>')
+                  f'<td><a href="#" class="olotamukaan" data-rid="{e(str(x["rid"]))}">'
+                  f'ota mukaan</a></td></tr>')
     if len(rt) == 1:
-        rt.append('<tr><td colspan="5" class="pikkuteksti">ei poimittuja rivejä</td></tr>')
+        rt.append('<tr><td colspan="5" class="pikkuteksti">Ei kuluja tällä kaudella. '
+                  'Tarkista poimintakategoria kohdasta Asetukset.</td></tr>')
     rt.append("</table>")
-    rivitaulu = "".join(rt)
-    netto, vanhat = oly_netto(L)
-    st = ['<table><tr><th>jäsen</th><th class="num">osuus kuluista</th>'
-          '<th class="num">maksanut</th><th class="num">saldo</th>'
-          '<th class="num">avoin lasku</th><th class="num">yhteensä</th>'
-          '<th></th></tr>']
-    vanhat_yht = sum(vanhat.values())
-    # Yhteensä-sarake lasketaan siirroista, ei saldoista: siirrot on
-    # pyöristetty sentteihin niin että ne täsmäävät keskenään, ja sarakkeen
-    # on näytettävä sama luku kuin alla oleva maksuohje.
-    maksut = oly_siirrot(L)
-    virta = {nm: 0.0 for nm in nimet}
-    for maksaja, saaja, summa, _ in maksut:
-        virta[maksaja] = virta.get(maksaja, 0.0) + summa
-        virta[saaja] = virta.get(saaja, 0.0) - summa
-    saldot = {nm: c / 100 for nm, c in sentteihin(L["velka"]).items()}
-    for nm in nimet:
-        v = saldot[nm]
-        # Pankkiirin puolella sama saatava näkyy miinuksena, jotta sarake
-        # summautuu nollaan eikä velka näytä katoavan matkalla.
-        vanha = vanhat.get(nm, 0.0) - (vanhat_yht if nm == pankkiiri else 0.0)
-        yht = virta[nm] if maksut else netto.get(nm, v + vanha)
-        if abs(yht) <= 0.005:
-            sanoitus = "tasan"
-        else:
-            sanoitus = "maksaa muille" if yht > 0 else "saa muilta"
-        st.append(f'<tr><td>{e(nm)}</td><td class="num">{eur2(L["osuus"][nm])}</td>'
-                  f'<td class="num">{eur2(L["maksettu"][nm])}</td>'
-                  f'<td class="num">{eur2(v)}</td>'
-                  f'<td class="num">{eur2(vanha) if abs(vanha) > 0.005 else "–"}</td>'
-                  f'<td class="num"><b>{eur2(yht)}</b></td>'
-                  f'<td class="pikkuteksti">{sanoitus}</td></tr>')
-    st.append("</table>")
-    tilit = {}
-    for j in oly.get("jasenet", []):
-        t = siisti(str(j.get("tili", "")))
-        if t:
-            tilit[j.get("nimi", "")] = t
-    if maksut:
-        mt = ['<p class="pikkuteksti">Näin saldot menevät nollaan ilman että rahaa '
-              'kierrätetään kenenkään kautta. Aiemmilta laskuilta avoin osa menee '
-              'aina pankkiirille, jolle se on laskutettu:</p><ul class="olmaksut">']
-        for maksaja, saaja, summa, vanha in maksut:
-            tili = tilit.get(saaja, "")
-            mt.append(f'<li><b>{e(maksaja)}</b> maksaa <b>{eur2(summa)} €</b> '
-                      f'{e(saaja)}lle'
-                      + (f' <span class="pikkuteksti">{e(tili)}</span>' if tili else
-                         ' <span class="pikkuteksti">(tili puuttuu: '
-                         'data/yhteistalous.json → jasenet[].tili)</span>')
-                      + (f' <span class="pikkuteksti">(sis. {eur2(vanha)} € aiemmilta '
-                         f'laskuilta)</span>' if vanha > 0.005 else "")
-                      + '</li>')
-        mt.append("</ul>")
-        st.append("".join(mt))
-    else:
-        st.append('<p class="pikkuteksti">Kaikki tasan — ei siirrettävää.</p>')
-    n_j = max(len(nimet), 1)
-    vt = ['<table><tr><th>kuvaus</th><th>jäseneltä</th><th class="num">€/kk</th>'
-          '<th class="num">kk</th><th class="num">yht. kaudella</th>'
-          '<th class="num">muille / jäsen</th><th></th></tr>']
-    for i, h in enumerate(oly.get("hyvitykset", [])):
-        s_kk = float(h.get("summa_kk", 0) or 0)
-        try:
-            mx = int(h.get("kk_max") or 0)
-        except (TypeError, ValueError):
-            mx = 0
-        kk_h = min(L["kk"], mx) if mx > 0 else L["kk"]
-        kk_n = f'{kk_h}{f" / {mx}" if mx > 0 else ""}'
-        yht_h = s_kk * kk_h
-        per_muu = yht_h / (n_j - 1) if n_j > 1 else 0.0
-        muut = [nm for nm in nimet if nm != siisti(str(h.get("jasenelta", "")))]
-        selite = (" · ".join(f"{e(nm)} +{eur2(per_muu)}" for nm in muut)) if muut else "—"
-        vt.append(f'<tr><td>{e(str(h.get("kuvaus", "")))}</td><td>{e(str(h.get("jasenelta", "")))}</td>'
-                  f'<td class="num">{eur2(s_kk)}</td><td class="num">{kk_n}</td>'
-                  f'<td class="num">{eur2(yht_h)}</td>'
-                  f'<td class="num">{eur2(per_muu)} <span class="pikkuteksti">{selite}</span></td>'
-                  f'<td><a href="#" class="olvakiopoisto" data-i="{i}">poista</a></td></tr>')
-    if len(vt) == 1:
-        vt.append('<tr><td colspan="7" class="pikkuteksti">ei vakioita</td></tr>')
-    vt.append("</table>")
-    lt = ['<table><tr><th>viikko</th>'] + [f'<th class="kesk">{e(nm)}</th>' for nm in nimet]
-    lt.append('<th class="num">boksi €</th><th class="num">€/läsnäolija</th></tr>')
+
+    # --- käsin lisätyt kulut ja hyvitykset
+    mukana = {x["kid"] for x in L["poimitut"] if x.get("kid")}
+    KT_OTSIKKO = ('<table><tr><th>Päivä</th><th>Mitä</th><th>Kuka maksoi</th>'
+                  '<th>Jaetaan</th><th class="num">€</th><th class="num">Kukin €</th>'
+                  '<th></th></tr>')
+    kt, aiemmat = [KT_OTSIKKO], [KT_OTSIKKO]
+    for i, k in enumerate(oly.get("kirjaukset", [])):
+        kid = _kirjaus_id(k)
+        # Vanhalle päivälle lisätty kirjaus tulee avoimelle laskulle, joten
+        # pelkkä päivämäärä ei kerro kuuluuko se jo laskutettuihin.
+        ennen = kid not in mukana and str(k.get("pvm", "")) <= L["alku"]
+        k_summa = float(k.get("summa", 0) or 0)
+        lo = [x for x in (k.get("osallistujat") or []) if x in nimet]
+        if not lo and k.get("jako") == "lasna":
+            try:
+                iso = date.fromisoformat(str(k.get("pvm", ""))).isocalendar()
+                raw = lasna.get(f"{iso[0]}-W{iso[1]:02d}", {})
+                lo = [nm for nm in nimet if raw.get(nm, 1)]
+            except ValueError:
+                pass
+        lo = lo or list(nimet)
+        kuka = e(str(k.get("maksaja", ""))) + (" (sai hyvityksen)" if k_summa < 0 else "")
+        muokkaa = ("" if ennen else
+                   f'<a href="#" class="olkmuokkaa" data-kid="{e(kid)}" '
+                   f'data-k="{e(json.dumps({"pvm": k.get("pvm", ""), "kuvaus": k.get("kuvaus", ""), "maksaja": k.get("maksaja", ""), "summa": k_summa, "osallistujat": lo}, ensure_ascii=False))}">'
+                   f'muokkaa</a> · ')
+        tuleva = (' <span class="pikkuteksti">(tulossa, ei vielä mukana)</span>'
+                  if str(k.get("pvm", "")) > L["loppu"] else "")
+        (aiemmat if ennen else kt).append(
+            f'<tr><td>{_fi_pvm(k.get("pvm", ""))}</td>'
+            f'<td>{e(str(k.get("kuvaus", "")))}{tuleva}</td><td>{kuka}</td>'
+            f'<td>{"kaikki" if len(lo) == len(nimet) else e(", ".join(lo))}</td>'
+            f'<td class="num">{eur2(k_summa)}</td>'
+            f'<td class="num">{eur2(k_summa / max(len(lo), 1))}</td>'
+            f'<td class="ol-toiminnot">{muokkaa}'
+            f'<a href="#" class="olpoisto" data-i="{i}">poista</a></td></tr>')
+    kirjaukset = ("".join(kt) + "</table>" if len(kt) > 1 else
+                  '<p class="pikkuteksti">Tällä kaudella ei ole vielä käsin lisättyjä kuluja.</p>')
+    # Aiempien kausien kirjaukset eivät kuulu tämän kauden laskelmaan eivätkä
+    # sen näkymään — mutta ne pysyvät poistettavissa, joten ne ovat taitoksen
+    # takana eivätkä poissa.
+    if len(aiemmat) > 1:
+        kirjaukset += (f'<details class="ol-aiemmat"><summary>Aiemmilla kausilla '
+                       f'laskutetut ({len(aiemmat) - 1})</summary>'
+                       + "".join(aiemmat) + "</table></details>")
+    osallistujaruudut = "".join(
+        f'<label><input type="checkbox" class="ol-osall" value="{e(nm)}" checked> '
+        f'{e(nm)}</label>' for nm in nimet)
+    lomake = (
+        f'<div class="ol-lomake" id="ol-lomake" data-alku="{e(alku_n)}">'
+        '<div class="ol-laji"><label><input type="radio" name="ol-laji" value="kulu" checked> '
+        'Joku maksoi yhteisen kulun</label>'
+        '<label><input type="radio" name="ol-laji" value="hyvitys"> '
+        'Joku sai yhteistä rahaa (palautus, hyvitys)</label></div>'
+        '<div class="ol-kentat">'
+        '<label class="lev">Mitä?<input id="ol-kuvaus" placeholder="esim. puutarhuri"></label>'
+        '<label>Summa €<input id="ol-summa" inputmode="decimal" placeholder="0,00"></label>'
+        f'<label>Päivä<input type="date" id="ol-pvm" value="{date.today().isoformat()}"></label>'
+        f'<label><span id="ol-maksajaotsikko">Kuka maksoi?</span>'
+        f'<select id="ol-maksaja">{maksaja_optiot}</select></label></div>'
+        f'<div class="ol-jako"><span>Jaetaan näiden kesken:</span>{osallistujaruudut}</div>'
+        '<p class="ol-esikatselu" id="ol-esikatselu" aria-live="polite"></p>'
+        '<button id="ol-lisaa" class="ol-paa">Lisää</button> '
+        '<button id="ol-peru" class="kevyt" hidden>peru muokkaus</button></div>')
+
+    # --- läsnäolo
+    lt = ['<table><tr><th>Viikko</th>'] + [f'<th class="kesk">{e(nm)}</th>' for nm in nimet]
+    lt.append('<th class="num">Boksi €</th><th class="num">Kukin €</th></tr>')
     for vk in L["vk_lista"]:
         raw = lasna.get(vk, {})
         lo = [nm for nm in nimet if raw.get(nm, 1)] or nimet
@@ -5643,78 +5871,39 @@ def olympos_osio(ledger, cfg=None):
             solut += (f'<td class="olpres" data-vk="{e(vk)}" data-nimi="{e(nm)}" '
                       f'data-arvo="{a}" title="klikkaa: läsnä / poissa">'
                       f'<span class="olmerkki">{merkki}</span></td>')
-        try:
-            ma = date.fromisocalendar(int(vk[:4]), int(vk[6:]), 1)
-            su = ma + timedelta(days=6)
-            if ma.month == su.month:
-                vali = f"{ma.day}.–{su.day}.{su.month}.{su.year}"
-            else:
-                vali = f"{ma.day}.{ma.month}.–{su.day}.{su.month}.{su.year}"
-            nimio = e(vali)
-        except ValueError:
-            nimio = e(vk)
         b = L["viikot"].get(vk, {}).get("boksi", 0.0)
-        lt.append(f'<tr><td>{nimio}</td>{solut}'
+        lt.append(f'<tr><td>{e(_fi_viikko(vk))}</td>{solut}'
                   f'<td class="num olluku">{eur2(b) if b else ""}</td>'
                   f'<td class="num olluku">{eur2(b / len(lo)) if b else ""}</td></tr>')
     if L["boksi_yht"]:
         summat = "".join(f'<td class="num olluku"><b>{eur2(L["boksi_osuus"][nm])}</b></td>'
                          for nm in nimet)
-        lt.append(f'<tr><td><b>Yhteensä €</b></td>{summat}'
+        lt.append(f'<tr><td><b>Osuus yhteensä €</b></td>{summat}'
                   f'<td class="num olluku"><b>{eur2(L["boksi_yht"])}</b></td><td></td></tr>')
     lt.append("</table>")
-    KT_OTSIKKO = ('<table><tr><th>pvm</th><th>kuvaus</th><th>maksaja</th>'
-                  '<th class="num">€</th><th>jaetaan</th>'
-                  '<th class="num">€/osallinen</th><th></th></tr>')
-    kt, aiemmat = [KT_OTSIKKO], [KT_OTSIKKO]
-    for i, k in enumerate(oly.get("kirjaukset", [])):
-        ennen = False
-        try:
-            ennen = (date.fromisoformat(str(k.get("pvm", "")))
-                     <= date.fromisoformat(L["alku"]))
-        except ValueError:
-            pass
-        k_summa = float(k.get("summa", 0) or 0)
-        osall = [x for x in (k.get("osallistujat") or []) if x in nimet]
-        if osall:
-            m_jako = len(osall)
-        elif k.get("jako") == "lasna":
-            try:
-                pk = date.fromisoformat(str(k.get("pvm", "")))
-                iso = pk.isocalendar()
-                vkey = f"{iso[0]}-W{iso[1]:02d}"
-                raw = oly.get("lasna", {}).get(vkey, {})
-                m_jako = len([nm for nm in nimet if raw.get(nm, 1)]) or len(nimet)
-            except ValueError:
-                m_jako = len(nimet)
-        else:
-            m_jako = max(len(nimet), 1)
-        per = eur2(k_summa / m_jako) if m_jako else ""
-        rivi = (f'<tr><td>{e(str(k.get("pvm", "")))}</td><td>{e(str(k.get("kuvaus", "")))}</td>'
-                f'<td>{e(str(k.get("maksaja", "")))}</td><td class="num">{eur2(k_summa)}</td>'
-                f'<td>{e(", ".join(k.get("osallistujat") or []) or ("läsnäviikko" if k.get("jako") == "lasna" else "kaikki"))}</td>'
-                f'<td class="num">{per}</td>'
-                f'<td><a href="#" class="olpoisto" data-i="{i}">poista</a></td></tr>')
-        (aiemmat if ennen else kt).append(rivi)
-    if len(kt) == 1:
-        kt.append('<tr><td colspan="7" class="pikkuteksti">ei kirjauksia tällä kaudella</td></tr>')
-    kt.append("</table>")
-    # Aiempien kausien kirjaukset eivät kuulu tämän kauden laskelmaan eivätkä
-    # sen näkymään — mutta ne pysyvät poistettavissa, joten ne ovat taitoksen
-    # takana eivätkä poissa.
-    if len(aiemmat) > 1:
-        aiemmat.append("</table>")
-        kt.append(f'<details class="ol-aiemmat"><summary>Aiempien kausien '
-                  f'kirjaukset ({len(aiemmat) - 2} kpl)</summary>'
-                  f'<p class="pikkuteksti">Nämä on laskutettu jo aiemmalla kaudella '
-                  f'eivätkä vaikuta nykyisiin saldoihin.</p>'
-                  + "".join(aiemmat) + "</details>")
-    osallistujaruudut = "".join(f'<label style="margin-right:.5rem"><input type="checkbox" '
-                                f'class="ol-osall" value="{e(nm)}" checked> {e(nm)}</label>'
-                                for nm in nimet)
-    jaot = " + ".join(f"{e(t)} {eur2(v)}" for t, v in
-                      sorted(L["jaetut"].items(), key=lambda x: -abs(x[1]))) or "—"
+    vihje = "" if L["boksi_yht"] else ('<p class="pikkuteksti">⚠ Kaudelta ei löytynyt '
+                                      'ruokaboksin veloituksia pääkirjasta.</p>')
+
+    # --- kk-vakiot
+    n_j = max(len(nimet), 1)
+    vt = ['<table><tr><th>Mitä</th><th>Kuka korvaa</th><th class="num">€/kk</th>'
+          '<th class="num">Kuukausia</th><th class="num">Yhteensä €</th>'
+          '<th class="num">Muut saavat, kukin €</th><th></th></tr>']
+    for i, h in enumerate(oly.get("hyvitykset", [])):
+        s_kk = float(h.get("summa_kk", 0) or 0)
+        kk_h = _hyvitys_kk(h, L["kk"])
+        katto = f' (enintään {h["kk_max"]})' if h.get("kk_max") else ""
+        vt.append(f'<tr><td>{e(str(h.get("kuvaus", "")))}</td>'
+                  f'<td>{e(str(h.get("jasenelta", "")))}</td>'
+                  f'<td class="num">{eur2(s_kk)}</td><td class="num">{kk_h}{e(katto)}</td>'
+                  f'<td class="num">{eur2(s_kk * kk_h)}</td>'
+                  f'<td class="num">{eur2(s_kk * kk_h / (n_j - 1)) if n_j > 1 else "–"}</td>'
+                  f'<td><a href="#" class="olvakiopoisto" data-i="{i}">poista</a></td></tr>')
+    vakiot = "".join(vt) + "</table>" if len(vt) > 1 else ""
+
+    # --- asetukset
     nykyinen = L["kategoria"]
+    puuttuu = ""
     if cfg:
         optiot = [f'<option value=""{"" if nykyinen else " selected"}>— ei käytössä —</option>']
         loytyi = False
@@ -5724,116 +5913,103 @@ def olympos_osio(ledger, cfg=None):
             optiot.append(f"<option{sel}>{e(k)}</option>")
         if nykyinen and not loytyi:
             optiot.append(f"<option selected>{e(nykyinen)}</option>")
+            puuttuu = (' <span class="pikkuteksti">⚠ kategoriaa ei vielä ole pääkirjassa — '
+                       "rivit poimitaan toistaiseksi vain vanhoilla tunnisteilla</span>")
         optiot.append('<option value="__uusi__">+ uusi kategoria…</option>')
         katvalinta = f'<select id="ol-kat">{"".join(optiot)}</select>'
-        puuttuu = ("" if (not nykyinen or loytyi) else
-                   ' <span class="pikkuteksti">⚠ kategoriaa ei vielä ole pääkirjassa — '
-                   "rivit poimitaan toistaiseksi vain vanhoilla tunnisteilla</span>")
     else:
         katvalinta = f'"{e(nykyinen)}"'
-        puuttuu = ""
-    vihje = "" if L["boksi_yht"] else ('<p class="pikkuteksti">⚠ Kaudelta ei löytynyt Ruokaboksi-rivejä '
-                                      "pääkirjasta — tarkista tarkastelujakson päivät.</p>")
-    otsikko = (siisti(str(oly.get("otsikko", "")))
-               or siisti(str(oly.get("kategoria", ""))) or "Yhteistalous")
-    kaudet_html = _oly_kaudet_html(L, eur2)
+    tilit = _oly_tilit(oly)
+    tilikentat = "".join(
+        f'<tr><td>{e(nm)}</td><td><input class="ol-tili" data-nimi="{e(nm)}" size="34" '
+        f'value="{e(tilit.get(nm, ""))}" placeholder="FI…"></td></tr>' for nm in nimet)
+    asetukset = (
+        '<details class="ol-taitos" id="ol-asetukset"><summary>Asetukset</summary>'
+        '<h4>Laskulla näkyvät tiedot</h4><table class="ol-asetustaulu">'
+        f'<tr><td>Otsikko</td><td><input id="ol-otsikko" size="20" value="{e(otsikko)}"></td></tr>'
+        f'<tr><td colspan="2" class="pikkuteksti">Tilinumerot, joille maksetaan:</td></tr>'
+        f'{tilikentat}</table>'
+        '<p class="pikkuteksti">Taustakuva: tallenna kuva nimellä raportit/tausta.jpg.</p>'
+        '<h4>Mitkä pääkirjan rivit ovat yhteisiä kuluja</h4>'
+        f'<p>Kategorian {katvalinta} rivit.{puuttuu} Tarkenne ratkaisee jaon:</p>'
+        '<table class="ol-asetustaulu">'
+        f'<tr><td>Läsnäolon mukaan</td><td><input id="ol-viikkotark" size="28" '
+        f'value="{e(", ".join(L["viikkojako"]))}" title="pilkuin eroteltuna"></td></tr>'
+        f'<tr><td>Jäsenen maksu {e(L["pankkiiri"])}lle</td><td><input id="ol-palautustark" size="28" '
+        f'value="{e(", ".join(L["palautustarkenteet"]))}" title="pilkuin eroteltuna"></td></tr>'
+        '<tr><td>Kaikki muut</td><td>jaetaan tasan</td></tr></table>'
+        '<p class="pikkuteksti">Ruokaboksi tunnistetaan lisäksi nimestä.</p>'
+        '<h4>Katso muuta jaksoa</h4>'
+        f'<p><input type="date" id="ol-nayta-alku" value="{e(alku_n)}"> – '
+        f'<input type="date" id="ol-nayta-loppu" value="{e(L["loppu"])}"> '
+        '<button id="ol-nayta">näytä</button></p>'
+        '<p class="pikkuteksti">Vaikuttaa vain tähän näkymään, ei laskuun. '
+        'Molemmat päivät ovat mukana.</p></details>')
+    rajattu = ("" if not (n_alku or n_loppu) else
+               f'<p class="huomio">Katsot rajattua jaksoa {e(vali)}, et koko avointa kautta. '
+               f'<button id="ol-nayta-kaikki">Palaa avoimeen kauteen</button></p>')
+    n_epaily = (f'<p class="huomio">⚠ {len(epailyt)} poimittua kulua kannattaa tarkistaa '
+                f'ennen laskun lähettämistä — ks. <a href="#ol-poimitut">Pääkirjasta '
+                f'poimitut kulut</a>.</p>' if epailyt else "")
     avaa_nappi = ('' if not L["kaudet"] else
-                  ' <button id="ol-avaa" class="kevyt" title="peruu viimeisimmän '
-                  'sulkemisen ja palauttaa kauden avoimeksi">avaa viimeisin kausi</button>')
-    return (f'<details id="yhteistalous"><summary><h2 style="display:inline">{e(otsikko)} \u2014 jaettujen kulujen reskontra '
-            f'({e(kausi_alku_nayton(L["alku"]))} →)</h2></summary><div class="pkortti">'
-            f'<p class="pikkuteksti"><a href="yhteistalous_erittely.html" target="_blank" '
-            f'rel="noopener" style="font-size:1.05em">🖨 Avaa tulostettava erittely uuteen '
-            f'välilehteen</a> — selaimen tulostuksesta (⌘P) saat PDF:n. '
-            f'Taustakuva: pudota kuva tiedostoksi raportit/tausta.jpg</p>'
-            f'<p class="pikkuteksti">Kausi '
-            f'{e(kausivali(kausi_alku_nayton(L["alku"]), L["loppu"]))} '
-            f'· boksi {eur2(L["boksi_yht"])} € '
-            f'· tasan jaetut: {jaot} · palautukset {eur2(L["palautus_yht"])} €</p>'
-            f'<p class="pikkuteksti">Näytettävä nimi: '
-            f'<input id="ol-otsikko" size="16" value="{e(otsikko)}" '
-            f'title="näkyy raportin ja erittelyn otsikossa"> '
-            f'(tyhjä = poimintakategorian nimi)</p>'
-            f'<p class="pikkuteksti">Poiminta pääkirjasta: kategorian {katvalinta} rivit{puuttuu} — '
-            f'<input id="ol-viikkotark" size="14" value="{e(", ".join(L["viikkojako"]))}" '
-            f'title="pilkuin eroteltuna"> jaetaan läsnäoloviikon mukaan, '
-            f'<input id="ol-palautustark" size="24" value="{e(", ".join(L["palautustarkenteet"]))}" '
-            f'title="pilkuin eroteltuna"> ovat jäsenten maksuja pankkiirille, '
-            f'muut tarkenteet (netti, sähkö, …) jaetaan tasan. Ruokaboksi tunnistetaan lisäksi '
-            f'nimestä kategoriasta riippumatta. Asetukset: data/yhteistalous.json.</p>'
-            f'{vihje}<h3>Saldot</h3>{"".join(st)}'
-            f'<h3>Läsnäolo viikoittain</h3><p class="pikkuteksti">Klikkaa solua: ✓ läsnä / – poissa. '
-            f'Viikon boksi jaetaan läsnäolijoiden kesken (jos kaikki poissa, jaetaan kaikille). '
-            f'Listassa ovat kauden viikot sekä ne viikot, joiden boksi on maksettu '
-            f'kaudella — viikolla ilman veloitusta läsnäolo ei vaikuta mihinkään.</p>'
-            f'{"".join(lt)}'
-            f'<p class="pikkuteksti"><button type="button" id="ol-paivita" hidden>'
-            f'päivitä eurot</button> <span id="ol-lasnatila"></span></p>'
-            f'<h3>Vakiot (kk-hyvitykset)</h3>'
-            f'<p class="pikkuteksti">Jäsenen saldoa veloitetaan summa joka kuukausi ja muille '
-            f'hyvitetään tasan — esim. autolataus: Ville korvaa yhteisölle sähköstä. '
-            f'Kaudella {L["kk"]} kk — kuukausi karttuu kuun vaihtuessa, ei siitä kun '
-            f'kauden alusta on kulunut kuukausi.</p>{"".join(vt)}'
-            f'<p>uusi vakio: <input id="ol-vk-kuvaus" placeholder="kuvaus" size="14"> '
-            f'<select id="ol-vk-jasen">{maksaja_optiot}</select> '
-            f'<input id="ol-vk-summa" placeholder="€/kk" size="6"> '
-            f'<input id="ol-vk-kk" placeholder="kk (tyhjä = rajaton)" size="12"> '
-            f'<button id="ol-vk-lisaa">lisää vakio</button></p>'
-            f'<h3>Kirjaukset</h3><p class="pikkuteksti">Yhteiskulut ja hyvitykset tilien '
-            f'ulkopuolelta. Positiivinen summa on yhteiskulu, jonka maksaja maksoi omasta '
-            f'pussistaan (esim. puutarhuri); negatiivinen on yhteinen hyvitys, joka jäi '
-            f'maksajan haltuun (esim. käteisenä saatu palautus) — se hyvitetään jakajille '
-            f'ja veloitetaan maksajalta.</p>{"".join(kt)}'
-            f'<h3>Poimitut rivit</h3><p class="pikkuteksti">Nämä rivit luetaan pääkirjasta jakoon. '
-            f'Jos jokin kuuluu eri kaudelle (esim. tasauspäivän jälkeen veloittunut edellisen '
-            f'kuun lasku), sulje se pois — se ei tuolloin vaikuta saldoihin.</p>{rivitaulu}'
-            f'<p>uusi: <input type="date" id="ol-pvm" value="{date.today().isoformat()}"> '
-            f'<input id="ol-kuvaus" placeholder="kuvaus" size="18"> '
-            f'<select id="ol-maksaja">{maksaja_optiot}</select> '
-            f'<input id="ol-summa" placeholder="summa" size="7"> '
-            f'jaetaan: {osallistujaruudut} '
-            f'<button id="ol-lisaa">lisää kirjaus</button></p>'
-            f'<p>Tarkastelujakso: <input type="date" id="ol-nayta-alku" '
-            f'value="{e(kausi_alku_nayton(L["alku"]))}"> – '
-            f'<input type="date" id="ol-nayta-loppu" value="{e(L["loppu"])}"> '
-            f'<button id="ol-nayta">näytä jakso</button> '
-            f'<span class="pikkuteksti">— rajaa laskennan valituille päiville, molemmat '
-            f'mukaan lukien (ei sulje kautta). Tyhjä alku = edellisen laskun jälkeinen '
-            f'päivä, tyhjä loppu = tänään.</span></p>'
-            f'{kaudet_html}'
-            f'<h3>Kauden sulkeminen</h3>'
-            f'<p class="pikkuteksti">Kun lasku on lähetetty, sulje kausi. Päivät ovat '
-            f'mukaan lukevia: kausi kattaa alkupäivän ja loppupäivän, ja seuraava '
-            f'kausi alkaa loppupäivää seuraavasta päivästä. Pankkiirille tulevat '
-            f'siirrot jäädytetään saataviksi, ja jäsenten myöhemmin maksamat suoritukset '
-            f'kuitataan niitä vastaan vanhimmasta laskusta alkaen — ne eivät enää sekoitu '
-            f'uuteen kauteen. Jäsenten keskinäisiä siirtoja ei seurata: ne näkyvät laskussa '
-            f'tiedoksi. Jos samalle kaudelle ilmestyy myöhemmin veloitus, se siirtyy '
-            f'seuraavalle laskulle merkittynä.</p>'
-            f'<p>Kausi <input type="date" id="ol-kausi-alku" '
-            f'value="{e(kausi_alku_nayton(L["alku"]))}" '
-            f'title="ensimmäinen kauteen kuuluva päivä"> – '
-            f'<input type="date" id="ol-kausi-loppu" value="{e(L["loppu"])}"> '
-            f'<button id="ol-sulje">sulje kausi ja laskuta</button> '
-            f'<button id="ol-tasaa" class="kevyt">sulje ilman saatavia</button>'
-            f'{avaa_nappi}</p>'
-            f'<p class="pikkuteksti">”Sulje ilman saatavia” on sitä varten, että rahat '
-            f'on jo siirretty eikä kenenkään tarvitse maksaa mitään.</p>'
-            f"</div></details>")
+                  '<p><button id="ol-avaa" class="kevyt" title="peruu viimeisimmän '
+                  'sulkemisen ja palauttaa kauden avoimeksi">Peru viimeisin sulkeminen'
+                  '</button></p>')
+    return (
+        f'<details id="yhteistalous"><summary><h2 style="display:inline">{e(otsikko)}: '
+        f'yhteiset kulut {e(vali)}</h2></summary><div class="pkortti">'
+        f'{rajattu}{n_epaily}'
+        f'<h3>Tilanne nyt</h3>{_oly_maksukortit(L, oly, vali, laskulla=False)}'
+        f'<details class="ol-taitos" open><summary>Mistä summat muodostuvat</summary>'
+        f'{_oly_koontitaulu(L, oly)}</details>'
+        f'<p><a class="ol-laskulinkki" href="yhteistalous_erittely.html" target="_blank" '
+        f'rel="noopener">🖨 Avaa lasku</a> <span class="pikkuteksti">Lähetettävä versio '
+        f'uuteen välilehteen. Tallenna PDF:ksi selaimen tulostuksesta.</span></p>'
+        f'<h3>Lisää kulu tai hyvitys</h3><p class="pikkuteksti">Kaikki, mikä ei näy '
+        f'pääkirjassa: jonkun omasta pussistaan maksama kulu tai jollekin yhteisesti '
+        f'palautettu raha.</p>{lomake}{kirjaukset}'
+        f'<h3>Ketkä olivat paikalla</h3><p class="pikkuteksti">Viikon ruokaboksi jaetaan '
+        f'paikalla olleiden kesken. Klikkaa merkkiä: ✓ paikalla, – poissa. Jos kaikki ovat '
+        f'poissa, boksi jaetaan kaikille.</p>{vihje}{"".join(lt)}'
+        f'<p class="pikkuteksti"><button type="button" id="ol-paivita" hidden>'
+        f'päivitä eurot</button> <span id="ol-lasnatila"></span></p>'
+        f'<h3 id="ol-poimitut">Pääkirjasta poimitut kulut</h3><p class="pikkuteksti">Tulevat '
+        f'mukaan itsestään. Sulje pois rivi, joka ei kuulu tälle laskulle.</p>{"".join(rt)}'
+        f'<h3>Kuukausikorvaukset</h3><p class="pikkuteksti">Toistuva korvaus, jonka yksi '
+        f'maksaa muille, esim. sähköauton lataus. Kuukausi kertyy kuun vaihtuessa: tällä '
+        f'kaudella {L["kk"]} kk.</p>{vakiot}'
+        f'<details class="ol-taitos"><summary>Lisää kuukausikorvaus</summary>'
+        f'<div class="ol-kentat"><label>Mitä?<input id="ol-vk-kuvaus"></label>'
+        f'<label>Kuka korvaa?<select id="ol-vk-jasen">{maksaja_optiot}</select></label>'
+        f'<label>€/kk<input id="ol-vk-summa" inputmode="decimal"></label>'
+        f'<label>Enintään kk (tyhjä = jatkuva)<input id="ol-vk-kk" inputmode="numeric"></label>'
+        f'</div><button id="ol-vk-lisaa">Lisää</button></details>'
+        f'<h3>Laskutus</h3><ol class="ol-vaiheet"><li>Tarkista summat ja '
+        f'<a href="yhteistalous_erittely.html" target="_blank" rel="noopener">avaa lasku</a>.</li>'
+        f'<li>Lähetä se maksajille.</li>'
+        f'<li>Sulje kausi: <input type="date" id="ol-kausi-alku" value="{e(alku_n)}" '
+        f'title="ensimmäinen kauteen kuuluva päivä"> – '
+        f'<input type="date" id="ol-kausi-loppu" value="{e(L["loppu"])}" '
+        f'title="viimeinen kauteen kuuluva päivä"> '
+        f'<button id="ol-sulje" class="ol-paa">Lasku lähetetty, sulje kausi</button></li></ol>'
+        f'<p class="pikkuteksti">Sulkemisen jälkeen summat eivät enää muutu, uusi kausi alkaa '
+        f'seuraavasta päivästä, ja {e(L["pankkiiri"])}lle tulevat maksut kuitataan laskulle '
+        f'itsestään. Myöhässä tulevat kulut siirtyvät seuraavalle laskulle.</p>'
+        f'<p class="pikkuteksti">Onko rahat jo siirretty? '
+        f'<button id="ol-tasaa" class="kevyt">Sulje kausi ilman laskua</button></p>'
+        f'{_oly_kaudet_html(L, eur2)}{avaa_nappi}{asetukset}</div></details>')
 
 
 def _oly_kaudet_html(L, eur2):
     """Lähetetyt laskut ja niiden maksutilanne, uusin ensin."""
     e = html.escape
     if not L["kaudet"]:
-        return ('<h3>Lähetetyt laskut</h3><p class="pikkuteksti">Ei suljettuja kausia. '
-                'Kun lasku on lähetetty, sulje kausi alta — silloin tulevat maksut '
-                'osataan kohdistaa siihen.</p>')
-    osat = ['<h3>Lähetetyt laskut</h3><table><tr><th>kausi</th><th>jäsen</th>'
-            '<th class="num">laskutettu €</th><th class="num">maksettu €</th>'
-            '<th class="num">avoinna €</th><th>maksut</th><th></th></tr>']
+        return ""
+    osat = ['<h3>Lähetetyt laskut</h3><table><tr><th>Kausi</th><th>Maksaja</th>'
+            '<th class="num">Lasku €</th><th class="num">Maksettu €</th>'
+            '<th class="num">Avoinna €</th><th>Maksupäivä</th><th></th></tr>']
     for kt in reversed(L["kaudet"]):
-        vali = f'{kt["alkupaiva"]} → {kt["loppu"]}'
+        vali = _fi_vali(kt["alkupaiva"], kt["loppu"])
         linkki = (f'<br><a href="yhteistalous_lasku_{e(kt["loppu"])}.html" '
                   f'target="_blank" rel="noopener" class="pikkuteksti">🖨 avaa lasku</a>')
         # Pankkiirin kirjanpito näkee vain hänelle tulevat maksut. Jäsenten
@@ -5855,7 +6031,10 @@ def _oly_kaudet_html(L, eur2):
         for nm in sorted(kt["saatavat"], key=lambda x: -kt["saatavat"][x]):
             jaljella = kt["jaljella"].get(nm, 0.0)
             maksut = [m for m in kt["maksut"] if m["jasen"] == nm]
-            mt = "<br>".join(f'{e(m["pvm"])} {eur2(m["summa"])}' for m in maksut) or "—"
+            # Summa kerrotaan vain kun maksu tuli osissa.
+            mt = "<br>".join(_fi_pvm(m["pvm"]) + (f' {eur2(m["summa"])} €'
+                             if len(maksut) > 1 or jaljella > 0.005 else "")
+                             for m in maksut) or "—"
             tila = ('<span class="plus">maksettu ✓</span>' if jaljella <= 0.005
                     else '<span class="miinus">avoinna</span>')
             osat.append(f'<tr><td>{(e(vali) + linkki) if eka else ""}</td><td>{e(nm)}</td>'
@@ -5869,10 +6048,11 @@ def _oly_kaudet_html(L, eur2):
                         f'keskinäiset siirrot, joita ei seurata: {muut_txt}</td></tr>')
     osat.append("</table>")
     yli = sum(kt["auki"] for kt in L["kaudet"])
-    osat.append(f'<p class="pikkuteksti">Avoinna yhteensä {eur2(yli)} €. '
-                f'Lasku seuraa vain pankkiirille tulevaa osaa; maksu kuitataan '
-                f'vanhimmasta laskusta alkaen, ja yli menevä osa siirtyy avoimen '
-                f'kauden saldoihin.</p>')
+    if yli > 0.005:
+        osat.append(f'<p class="pikkuteksti">Avoinna yhteensä {eur2(yli)} €. Maksu '
+                    f'kuitataan vanhimmasta laskusta alkaen.</p>')
+    else:
+        osat.append('<p class="pikkuteksti">Kaikki lähetetyt laskut on maksettu.</p>')
     return "".join(osat)
 
 
@@ -7037,6 +7217,52 @@ document.addEventListener('click',function(ev){
       location.reload();
     }).catch(function(err){vapaa();alert('ei onnistunut: '+err);});
 });
+// Yhteiskulun lomake. Käyttäjä valitsee lajin sanoin ja kirjoittaa summan ilman
+// etumerkkiä; miinus on ohjelman sisäinen tapa merkitä hyvitys.
+function olLomake(){
+  const laji=document.querySelector('input[name="ol-laji"]:checked').value;
+  let t=document.getElementById('ol-summa').value.replace(/[\\s\u00a0\u20ac]/g,'')
+    .replace('\u2212','-');
+  if(t.indexOf(',')>=0){t=t.replace(/\\./g,'').replace(',','.');}
+  const luku=/^-?\\d+(\\.\\d+)?$/.test(t)?Math.round(Math.abs(parseFloat(t))*100)/100:0;
+  const u={laji:laji,summa:laji==='hyvitys'?-luku:luku,
+    kuvaus:document.getElementById('ol-kuvaus').value.trim(),
+    pvm:document.getElementById('ol-pvm').value,
+    maksaja:document.getElementById('ol-maksaja').value,
+    jakajat:Array.prototype.slice.call(document.querySelectorAll('.ol-osall'))
+      .filter(function(x){return x.checked;}).map(function(x){return x.value;}),virhe:''};
+  if(!u.kuvaus){u.virhe='Kirjoita, mist\u00e4 kulusta on kyse. Teksti n\u00e4kyy laskulla.';}
+  else if(!luku){u.virhe='Anna summa numeroina, esim. 45,50.';}
+  else if(!u.pvm){u.virhe='Valitse p\u00e4iv\u00e4.';}
+  else if(!u.jakajat.length){u.virhe='Valitse v\u00e4hint\u00e4\u00e4n yksi, jonka kesken summa jaetaan.';}
+  return u;
+}
+function olEsikatselu(nayta){
+  const p=document.getElementById('ol-esikatselu');
+  if(!p)return;
+  const t=olLomake(), hyv=t.laji==='hyvitys';
+  document.getElementById('ol-maksajaotsikko').textContent=hyv?'Kuka sai rahat?':'Kuka maksoi?';
+  p.className='ol-esikatselu'+(nayta&&t.virhe?' ol-varoitus':'');
+  if(nayta&&t.virhe){p.textContent=t.virhe;return;}
+  if(!t.summa||!t.jakajat.length){p.textContent='';return;}
+  const e2=function(x){return x.toFixed(2).replace('.',',')+' \u20ac';};
+  const s=Math.abs(t.summa), kukin=s/t.jakajat.length;
+  const oma=t.jakajat.indexOf(t.maksaja)>=0?kukin:0;
+  let m=t.jakajat.join(', ')+': '+(hyv?'hyvityst\u00e4 ':'osuus ')+e2(kukin)+
+    (t.jakajat.length>1?' kukin':'')+'. ';
+  if(s-oma>0.004){m+=t.maksaja+(hyv?' on velkaa muille ':' saa muilta ')+e2(s-oma)+'.';}
+  else{m+='T\u00e4m\u00e4 ei muuta kenenk\u00e4\u00e4n saldoa.';}
+  const alku=document.getElementById('ol-lomake').getAttribute('data-alku');
+  if(t.pvm&&t.pvm<alku){m+=' Huom: p\u00e4iv\u00e4 on ennen t\u00e4m\u00e4n kauden alkua.';}
+  p.textContent=m;
+}
+['input','change'].forEach(function(l){document.addEventListener(l,function(ev){
+  if(ev.target.closest&&ev.target.closest('#ol-lomake')){
+    // Käsin kirjoitettu miinus tarkoittaa hyvitystä.
+    if(ev.target.id==='ol-summa'&&/^\\s*[-\u2212]/.test(ev.target.value)){
+      document.querySelector('input[name="ol-laji"][value="hyvitys"]').checked=true;}
+    olEsikatselu();}
+});});
 function vapautaRivi(vid){
   fetch('api/vapauta',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({id:vid})})
@@ -7466,6 +7692,15 @@ document.addEventListener('click',function(ev){
 });
 document.addEventListener('change',function(ev){
   const el=ev.target;
+  if(el.classList&&el.classList.contains('ol-tili')){
+    if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
+    fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({tili_nimi:el.getAttribute('data-nimi'),tili:el.value})})
+      .then(function(r){return r.json();}).then(function(v){
+        if(!v.ok){alert(v.virhe||'virhe');return;}
+        paivitaSivu('yhteistalous','tilinumero tallennettu \u2713');});
+    return;
+  }
   if(el.id==='ol-otsikko'){
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -7634,16 +7869,45 @@ document.addEventListener('click',function(ev){
     return;}
   if(ev.target.id==='ol-lisaa'){ev.preventDefault();
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
+    const t=olLomake();
+    if(t.virhe){olEsikatselu(true);return;}
+    const nappi=ev.target;nappi.disabled=true;
+    const runko={kirjaus:{pvm:t.pvm,kuvaus:t.kuvaus,maksaja:t.maksaja,summa:t.summa,
+      osallistujat:t.jakajat}};
+    const korvaa=document.getElementById('ol-lomake').getAttribute('data-korvaa');
+    if(korvaa){runko.kirjaus_korvaa=korvaa;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({kirjaus:{pvm:document.getElementById('ol-pvm').value,
-        kuvaus:document.getElementById('ol-kuvaus').value,
-        maksaja:document.getElementById('ol-maksaja').value,
-        summa:document.getElementById('ol-summa').value,
-        osallistujat:Array.prototype.slice.call(document.querySelectorAll('.ol-osall'))
-          .filter(function(x){return x.checked;}).map(function(x){return x.value;})}})})
+      body:JSON.stringify(runko)})
+      .then(function(r){return r.json();}).then(function(v){
+        if(!v.ok){nappi.disabled=false;alert(v.virhe||'virhe');return;}
+        paivitaSivu('yhteistalous',korvaa?'kirjaus muutettu \u2713':'kirjaus lis\u00e4tty \u2713');
+      }).catch(function(err){nappi.disabled=false;alert('ei onnistunut: '+err);});
+    return;}
+  const okm=ev.target.closest('.olkmuokkaa');
+  if(okm){ev.preventDefault();
+    const k=JSON.parse(okm.getAttribute('data-k'));
+    const lom=document.getElementById('ol-lomake');
+    lom.setAttribute('data-korvaa',okm.getAttribute('data-kid'));
+    lom.querySelector('input[name="ol-laji"][value="'+(k.summa<0?'hyvitys':'kulu')+'"]').checked=true;
+    document.getElementById('ol-kuvaus').value=k.kuvaus;
+    document.getElementById('ol-summa').value=Math.abs(k.summa).toFixed(2).replace('.',',');
+    document.getElementById('ol-pvm').value=k.pvm;
+    document.getElementById('ol-maksaja').value=k.maksaja;
+    document.querySelectorAll('.ol-osall').forEach(function(x){
+      x.checked=k.osallistujat.indexOf(x.value)>=0;});
+    document.getElementById('ol-lisaa').textContent='Tallenna muutos';
+    document.getElementById('ol-peru').hidden=false;
+    olEsikatselu();lom.scrollIntoView({block:'center'});
+    document.getElementById('ol-kuvaus').focus();
+    return;}
+  if(ev.target.id==='ol-peru'){ev.preventDefault();paivitaSivu('yhteistalous');return;}
+  if(ev.target.id==='ol-nayta-kaikki'){ev.preventDefault();
+    if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
+    fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({nayta_alku:'',nayta_loppu:''})})
       .then(function(r){return r.json();}).then(function(v){
         if(!v.ok){alert(v.virhe||'virhe');return;}
-        paivitaSivu('yhteistalous','kirjaus lis\u00e4tty \u2713');});
+        paivitaSivu('yhteistalous');});
     return;}
   if(ev.target.id==='ol-nayta'){ev.preventDefault();
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
@@ -7661,8 +7925,8 @@ document.addEventListener('click',function(ev){
     const b=document.getElementById('ol-kausi-loppu').value;
     if(!a||!b){alert('anna kauden alku- ja loppup\u00e4iv\u00e4');return;}
     if(!confirm('Suljetaanko kausi '+a+' \u2192 '+b+'?'+(laskuta?
-        ' Pankkiirille tulevat siirrot j\u00e4\u00e4dytet\u00e4\u00e4n saataviksi ja tulevat '+
-        'maksut kuitataan niit\u00e4 vastaan.':' Kausi suljetaan ilman saatavia.'))){return;}
+        ' Summat lukitaan ja tulevat maksut kuitataan t\u00e4lle laskulle.':
+        ' Kenenk\u00e4\u00e4n ei j\u00e4\u00e4 maksettavaa.'))){return;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({sulje_kausi:{alku:a,loppu:b,laskuta:laskuta}})})
       .then(function(r){return r.json();}).then(function(v){
@@ -7671,8 +7935,8 @@ document.addEventListener('click',function(ev){
     return;}
   if(ev.target.id==='ol-avaa'){ev.preventDefault();
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
-    if(!confirm('Avataanko viimeisin suljettu kausi uudelleen? Sen saatavat '+
-                'poistuvat ja rivit palaavat avoimeen kauteen.')){return;}
+    if(!confirm('Perutaanko viimeisimm\u00e4n kauden sulkeminen? Sen lasku '+
+                'poistuu ja kulut palaavat avoimeen kauteen.')){return;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({avaa_kausi:true})})
       .then(function(r){return r.json();}).then(function(v){
@@ -8360,8 +8624,48 @@ td.num.klik {{ text-decoration:none }}
 #yhteistalous th {{ text-align:left }}
 #yhteistalous th.num {{ text-align:right }}
 #yhteistalous th.kesk {{ text-align:center }}
-ul.olmaksut {{ margin:.2rem 0 .8rem; padding-left:1.2rem }}
-ul.olmaksut li {{ margin:.15rem 0 }}
+#yhteistalous h3 {{ margin:2rem 0 .3rem }}
+#yhteistalous h4 {{ margin:1rem 0 .3rem }}
+#yhteistalous td {{ vertical-align:top }}
+.maksukortit {{ display:flex; flex-wrap:wrap; gap:.8rem; margin:.5rem 0 1rem }}
+.maksukortti {{ flex:1 1 17rem; border:1.5px solid var(--muste); border-radius:8px;
+  padding:.7rem 1rem; background:#fff }}
+.maksukortti .paljonko {{ font-size:1.7rem; font-weight:700; line-height:1.25 }}
+.maksukortti dl {{ display:grid; grid-template-columns:auto 1fr; gap:.1rem .7rem;
+  margin:.3rem 0 0; font-size:.88rem }}
+.maksukortti dt {{ color:#6b665c }}
+.maksukortti dd {{ margin:0 }}
+.koonti .yht {{ color:#6b665c }}
+.koonti tr.summa td {{ border-top:1px solid var(--muste) }}
+.koonti tr.tulos td {{ font-weight:700; border-top:2px solid var(--muste); background:#f1ede4 }}
+.koonti .sana {{ font-weight:400 }}
+.ol-taitos {{ margin:.6rem 0 }}
+.ol-taitos > summary {{ cursor:pointer; padding:.2rem 0 }}
+#ol-asetukset {{ margin-top:2rem; border-top:1px solid var(--vaalea); padding-top:.8rem }}
+.ol-asetustaulu {{ width:auto }}
+.ol-lomake {{ background:#fff; border:1px solid #e2dbcb; border-radius:8px;
+  padding:.8rem 1rem; margin:.4rem 0 1rem }}
+.ol-laji {{ display:flex; flex-wrap:wrap; gap:.3rem 1.4rem; margin-bottom:.6rem }}
+.ol-kentat {{ display:flex; flex-wrap:wrap; gap:.6rem; margin:.4rem 0 }}
+.ol-kentat label {{ display:flex; flex-direction:column; font-size:.85rem; color:#6b665c;
+  flex:1 1 8rem }}
+.ol-kentat label.lev {{ flex:2 1 14rem }}
+#yhteistalous input:not([type=checkbox]):not([type=radio]), #yhteistalous select {{
+  font:inherit; font-size:16px; padding:.3rem .45rem; border:1px solid #cfc7b6;
+  border-radius:5px; background:#fff; color:var(--muste); max-width:100% }}
+.ol-jako {{ display:flex; flex-wrap:wrap; gap:.3rem 1rem; margin:.5rem 0 }}
+.ol-esikatselu {{ min-height:1.5em; margin:.5rem 0; font-size:.92rem }}
+#yhteistalous button {{ font:inherit; font-size:.9rem; padding:.3rem .8rem; border-radius:6px;
+  border:1px solid var(--muste); background:#fff; color:var(--muste); cursor:pointer }}
+#yhteistalous button.ol-paa {{ background:var(--muste); color:var(--paperi) }}
+.ol-varoitus {{ color:var(--meno); font-size:.88em }}
+.ol-pois td {{ opacity:.55 }}
+.ol-toiminnot {{ white-space:nowrap }}
+.ol-vaiheet li {{ margin:.4rem 0 }}
+@media (max-width:640px) {{
+  .koonti .yht {{ display:none }}
+  #yhteistalous .pkortti {{ padding:.8rem .6rem; overflow-x:auto }}
+}}
 .olnotemuokkaa {{ text-decoration:none }}
 .olnote {{ font-size:.85em; color:#5c574c; border-bottom:1px dotted #c9c3b8 }}
 .olnote.tyhja {{ color:#a49d8e; font-style:italic }}
@@ -11411,13 +11715,18 @@ def cmd_selaa(args):
                     if pyynto.get("kirjaus"):
                         k = pyynto["kirjaus"]
                         try:
-                            summa = float(str(k.get("summa", "")).replace(",", "."))
+                            summa = k.get("summa", "")
+                            summa = (round(float(summa), 2)
+                                     if isinstance(summa, (int, float))
+                                     else parsi_summa(str(summa)))
+                            date.fromisoformat(siisti(str(k.get("pvm", ""))))
                         except ValueError:
-                            return self._json({"ok": False, "virhe": "summa ei ole luku"})
+                            return self._json({"ok": False,
+                                               "virhe": "summa tai päivä ei kelpaa"})
                         if not siisti(str(k.get("pvm", ""))) or summa == 0:
                             return self._json({"ok": False,
                                                "virhe": "pvm ja nollasta poikkeava summa vaaditaan"})
-                        oly.setdefault("kirjaukset", []).append(
+                        uusi_k = (
                             {"pvm": siisti(str(k.get("pvm", ""))),
                              "kuvaus": siisti(str(k.get("kuvaus", ""))),
                              "maksaja": siisti(str(k.get("maksaja", ""))),
@@ -11425,6 +11734,23 @@ def cmd_selaa(args):
                              "jako": siisti(str(k.get("jako", "tasan"))) or "tasan",
                              "osallistujat": [siisti(str(x)) for x in (k.get("osallistujat") or [])
                                               if siisti(str(x))]})
+                        lista = oly.setdefault("kirjaukset", [])
+                        korvaa = siisti(str(pyynto.get("kirjaus_korvaa", "")))
+                        if korvaa:
+                            # Laskutettua kirjausta ei muuteta: sen tunniste
+                            # vaihtuisi ja sama kulu tulisi uudelle laskulle.
+                            if any(korvaa in (kk.get("rivit") or [])
+                                   for kk in _oly_kaudet(oly)):
+                                return self._json({"ok": False, "virhe":
+                                                   "kirjaus on jo laskutettu"})
+                            i = next((i for i, x in enumerate(lista)
+                                      if _kirjaus_id(x) == korvaa), None)
+                            if i is None:
+                                return self._json({"ok": False, "virhe":
+                                                   "kirjausta ei löydy — lataa sivu uudelleen"})
+                            lista[i] = uusi_k
+                        else:
+                            lista.append(uusi_k)
                     if pyynto.get("hyvitys"):
                         hv = pyynto["hyvitys"]
                         try:
@@ -11465,6 +11791,10 @@ def cmd_selaa(args):
                         if kentta in pyynto:
                             oly[kentta] = [siisti(str(x)).lower()
                                            for x in str(pyynto[kentta]).split(",") if siisti(str(x))]
+                    if pyynto.get("tili_nimi"):
+                        for j in oly.get("jasenet", []):
+                            if j.get("nimi") == pyynto["tili_nimi"]:
+                                j["tili"] = siisti(str(pyynto.get("tili", "")))
                     if "otsikko" in pyynto:
                         oly["otsikko"] = siisti(str(pyynto.get("otsikko", "")))
                     if "kategoria" in pyynto and pyynto.get("kategoria") != "__uusi__":

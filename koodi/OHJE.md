@@ -608,54 +608,49 @@ itsestään seuraavalla kirjoituskerralla.
 
 ## Yhteistalous — jaetut kotitalouskulut
 
-Raportin **Yhteistalous**-osio on kimppatalouden reskontra: valitse valikosta
-poimintakategoria (esim. `Yhteistalous`), niin sen rivit jaetaan tarkenteen
-mukaan — viikkojako-tarkenteet (oletuksena `ruokaboksi`) painotetaan
-klikattavan läsnäoloruudukon mukaan toimitusviikoille (ruudukossa ovat kauden
-viikot sekä ne viikot, joiden veloitus on maksettu kaudella), palautus-tarkenteet
-ovat jäsenten maksuja pankkiirille, ja kaikki muut tarkenteet (netti,
-sähkö, …) jaetaan tasan. Kuukausittaiset vakiohyvitykset (esim. auton
-lataussähkö) ja kertaluontoiset käsikirjaukset osallistujavalintoineen
-lisätään lomakkeilla. Kirjauksen positiivinen summa on yhteiskulu tilien
-ulkopuolelta (joku muu kuin pankkiiri maksoi puutarhurin), negatiivinen on
-yhteinen hyvitys tilien ulkopuolelta (käteisenä saatu palautus): se
-hyvitetään jakajille ja veloitetaan siltä, jonka haltuun raha jäi. Tyypittömään poimittuun riviin — sellaiseen, jonka
-tyyppi on `(muu)` — voi kirjoittaa oman kuvauksen (*lisää kuvaus* rivin nimen
-alla). Se tallentuu pääkirjaan ja näkyy myös tulostettavassa erittelyssä,
-jotta "K-rauta Lanterna 184,75" ei ole puolen vuoden päästä arvoitus
-kenellekään. Ruokaboksi, sähkö ja muut nimetyt tyypit kertovat jo itsestään
-mitä ovat, joten niille kehotusta ei näytetä; jo kirjoitettu kuvaus näkyy
-silti aina. Saldot summautuvat aina nollaan, ja 🖨-linkki avaa
-tulostettavan erittelyn (selaimen tulostuksesta PDF). Asetukset ja
-läsnäolot elävät tiedostossa `data/yhteistalous.json`.
+Raportin yhteistalousosio laskee, kuka on kenellekin velkaa yhteisistä kuluista.
+Osio etenee käyttöjärjestyksessä:
 
-**Kuka maksaa kenelle.** Toimenpiteet-lista näyttää vähimmän määrän
-siirtoja, joilla saldot menevät nollaan: suurin velallinen maksaa suoraan
-suurimmalle saatavalle. Rahaa ei siis kierrätetä pankkiirin kautta eikä
-kenenkään tarvitse olla välikätenä. Aiemmilta laskuilta avoin osa menee
-aina pankkiirille, jolle se on laskutettu. Lisää jäsenten tilinumerot
-tiedostoon `data/yhteistalous.json` → `jasenet[].tili`, niin ne näkyvät
-maksuohjeissa.
+1. **Tilanne nyt**: kuka maksaa, paljonko ja kenelle. Taulukko *Mistä summat
+   muodostuvat* näyttää jokaisen jäsenen laskelman rivi riviltä.
+2. **Lisää kulu tai hyvitys**: kaikki, mikä ei näy pääkirjassa. Valitse, maksoiko
+   joku yhteisen kulun vai saiko joku yhteistä rahaa (esim. palautuksen). Miinusta
+   ei tarvitse kirjoittaa. Lomake kertoo ennen tallennusta, miten saldot muuttuvat.
+   Kirjausta voi muokata, kunnes se on laskutettu.
+3. **Ketkä olivat paikalla**: ruokaboksi jaetaan toimitusviikolla paikalla olleiden
+   kesken.
+4. **Pääkirjasta poimitut kulut**: tulevat mukaan itsestään. Rivin voi sulkea pois,
+   ja nimettömään riviin voi kirjoittaa kuvauksen, joka näkyy myös laskulla.
+   Ohjelma varoittaa, jos rivi näyttää jo laskutetulta tai jäsenen maksulta, jolta
+   puuttuu tarkenne.
+5. **Kuukausikorvaukset**: toistuva korvaus yhdeltä muille, esim. auton lataus.
+6. **Laskutus**: avaa lasku, lähetä se ja sulje kausi.
+7. **Asetukset**: laskun otsikko, tilinumerot, poimintakategoria ja tarkenteet.
 
-**Kaudet ja laskut.** Kun lasku on lähetetty, sulje kausi: anna sen alku- ja
-loppupäivä ja paina *sulje kausi ja laskuta*. Päivät ovat mukaan lukevia —
-kausi 21.7.–20.10. kattaa molemmat päivät, ja seuraava kausi alkaa 21.10.
-Kauteen merkitty alkupäivä jää talteen sellaisena kuin se laskutettiin, joten
-lähetetyn laskun otsikko ei muutu jälkikäteen. Pankkiirille tulevat siirrot
-jäädytetään saataviksi, ja jäsenten myöhemmin maksamat suoritukset kuitataan
-niitä vastaan vanhimmasta laskusta alkaen — vasta yli menevä osa vaikuttaa
-uuteen kauteen. Jäsenten keskinäisiä siirtoja (Viivi maksaa Sarille) ei
-seurata: pankkiirin kirjanpito ei näe niitä, joten ne näkyvät laskussa vain
-tiedoksi eivätkä pidä sitä avoimena. Ilman sulkemista lähetetyn laskun maksu näyttäisi ennakkomaksulta
-kaudella, jolla maksajalle ei ole vielä ehtinyt kertyä kuluja.
+Poimintakategorian rivit jaetaan tarkenteen mukaan. Läsnäolon mukaan jaettavat
+(oletuksena `ruokaboksi`) painotetaan viikoittain, maksutarkenteet
+(`yhteiskulupalautus`) ovat jäsenten maksuja pankkiirille eli sille, jonka tililtä
+kulut maksetaan, ja kaikki muut (netti, sähkö, …) jaetaan tasan.
 
-Jos samalle kaudelle ilmestyy pääkirjaan veloitus vasta laskun lähdettyä,
-se siirtyy seuraavalle laskulle merkinnällä *↩ myöhässä kaudelta* — takautuvasti
-ei enää laskuteta, mutta kulu ei myöskään katoa. Jokaisesta suljetusta
-kaudesta syntyy oma tulostettava lasku (`raportit/yhteistalous_lasku_*.html`),
-ja avoimet saatavat kulkevat mukana seuraavan laskun toimenpiteissä.
-*Sulje ilman saatavia* on sitä varten, että rahat on jo siirretty. Väärään
-päivään painettu sulkeminen perutaan napista *avaa viimeisin kausi*.
+**Kuka maksaa kenelle.** Ohjelma etsii vähimmän määrän siirtoja, joilla saldot
+menevät nollaan. Aiemmilta laskuilta avoin osa menee aina pankkiirille, jolle se on
+laskutettu.
+
+**Lasku** on tehty maksajalle, joka ei tunne ohjelmaa: ensin summa, tili ja viesti,
+sitten laskelma ja lopuksi kulut yksitellen. Se kertoo myös, onko edellinen lasku
+maksettu. PDF syntyy selaimen tulostuksesta.
+
+**Kauden sulkeminen.** Kun lasku on lähetetty, paina *Lasku lähetetty, sulje kausi*.
+Molemmat päivät ovat mukana: kausi 21.7.–20.10. kattaa ne, ja seuraava alkaa 21.10.
+Summat lukitaan, ja myöhemmin tulevat maksut kuitataan vanhimmasta laskusta alkaen.
+Ilman sulkemista maksu näyttäisi ennakkomaksulta uudelle kaudelle. Jäsenten
+keskinäisiä siirtoja ei seurata, koska pankkiirin kirjanpito ei näe niitä.
+
+Suljetulle kaudelle myöhässä tuleva kulu siirtyy seuraavalle laskulle, ja laskulla
+lukee, että se on edelliseltä kaudelta. Jokaisesta suljetusta kaudesta jää oma lasku
+(`raportit/yhteistalous_lasku_*.html`). Jos tietoja muutetaan sulkemisen jälkeen,
+lasku kertoo alkuperäiset summat. Jos rahat on jo siirretty, käytä nappia *Sulje
+kausi ilman laskua*. Väärän sulkemisen peruu *Peru viimeisin sulkeminen*.
 
 ## Tiedostot
 
