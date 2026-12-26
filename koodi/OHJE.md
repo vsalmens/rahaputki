@@ -616,7 +616,7 @@ Osio etenee käyttöjärjestyksessä:
 2. **Lisää kulu tai hyvitys**: kaikki, mikä ei näy pääkirjassa. Valitse, maksoiko
    joku yhteisen kulun vai saiko joku yhteistä rahaa (esim. palautuksen). Miinusta
    ei tarvitse kirjoittaa. Lomake kertoo ennen tallennusta, miten saldot muuttuvat.
-   Kirjausta voi muokata, kunnes se on laskutettu.
+   Kirjausta voi muokata ja sen voi poistaa, kunnes se on laskutettu.
 3. **Ketkä olivat paikalla**: ruokaboksi jaetaan toimitusviikolla paikalla olleiden
    kesken.
 4. **Pääkirjasta poimitut kulut**: tulevat mukaan itsestään. Rivin voi sulkea pois,

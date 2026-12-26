@@ -283,7 +283,7 @@ TARKISTETTAVAT = RAPORTIT / "tarkistettavat.csv"
 # .githooks/pre-commit hoitaa sen, jottei versio jää jälkeen koodista niin kuin
 # kävi v125:n kohdalla: kolmisenkymmentä committia samalla numerolla, eikä
 # toisella koneella voinut päätellä kumpi koodi siellä ajaa.
-VERSIO = "v0.52"
+VERSIO = "v0.53"
 
 LEDGER_KENTAT = ["id", "pvm", "tili", "summa", "saaja", "selite", "kategoria",
                  "tarkenne", "peruste", "lahde", "tila", "muistiinpano"]
@@ -4957,6 +4957,14 @@ def _oly_kaudet(oly):
     return sorted(kaudet, key=lambda k: (str(k["loppu"]), str(k["alku"])))
 
 
+def oly_on_laskutettu(oly, kid):
+    """Kuuluuko kirjaus suljetulle kaudelle? Laskutettua kirjausta ei muuteta
+    eikä poisteta: lähetetty lasku piirretään samoista tiedoista uudelleen, ja
+    ilman kirjausta se näyttäisi summia, joita kukaan ei ole laskuttanut."""
+    return any(kid in {str(x) for x in (k.get("rivit") or [])}
+               for k in _oly_kaudet(oly))
+
+
 def oly_avoin_alku(oly):
     """Avoimen kauden alkupäivä: viimeisimmän suljetun kauden loppu, tai jos
     kausia ei ole suljettu, vanha tasauspäivä."""
@@ -5799,7 +5807,7 @@ def olympos_osio(ledger, cfg=None):
                   '<th>Jaetaan</th><th class="num">€</th><th class="num">Kukin €</th>'
                   '<th></th></tr>')
     kt, aiemmat = [KT_OTSIKKO], [KT_OTSIKKO]
-    for i, k in enumerate(oly.get("kirjaukset", [])):
+    for k in oly.get("kirjaukset", []):
         kid = _kirjaus_id(k)
         # Vanhalle päivälle lisätty kirjaus tulee avoimelle laskulle, joten
         # pelkkä päivämäärä ei kerro kuuluuko se jo laskutettuihin.
@@ -5819,6 +5827,9 @@ def olympos_osio(ledger, cfg=None):
                    f'<a href="#" class="olkmuokkaa" data-kid="{e(kid)}" '
                    f'data-k="{e(json.dumps({"pvm": k.get("pvm", ""), "kuvaus": k.get("kuvaus", ""), "maksaja": k.get("maksaja", ""), "summa": k_summa, "osallistujat": lo}, ensure_ascii=False))}">'
                    f'muokkaa</a> · ')
+        poista = ('<span class="pikkuteksti">laskutettu</span>'
+                  if oly_on_laskutettu(oly, kid) else
+                  f'<a href="#" class="olpoisto" data-kid="{e(kid)}">poista</a>')
         tuleva = (' <span class="pikkuteksti">(tulossa, ei vielä mukana)</span>'
                   if str(k.get("pvm", "")) > L["loppu"] else "")
         (aiemmat if ennen else kt).append(
@@ -5827,16 +5838,15 @@ def olympos_osio(ledger, cfg=None):
             f'<td>{"kaikki" if len(lo) == len(nimet) else e(", ".join(lo))}</td>'
             f'<td class="num">{eur2(k_summa)}</td>'
             f'<td class="num">{eur2(k_summa / max(len(lo), 1))}</td>'
-            f'<td class="ol-toiminnot">{muokkaa}'
-            f'<a href="#" class="olpoisto" data-i="{i}">poista</a></td></tr>')
+            f'<td class="ol-toiminnot">{muokkaa}{poista}</td></tr>')
     kirjaukset = ("".join(kt) + "</table>" if len(kt) > 1 else
                   '<p class="pikkuteksti">Tällä kaudella ei ole vielä käsin lisättyjä kuluja.</p>')
     # Aiempien kausien kirjaukset eivät kuulu tämän kauden laskelmaan eivätkä
-    # sen näkymään — mutta ne pysyvät poistettavissa, joten ne ovat taitoksen
-    # takana eivätkä poissa.
+    # sen näkymään, mutta laskut piirretään niistä, joten ne ovat luettavissa
+    # taitoksen takana.
     if len(aiemmat) > 1:
-        kirjaukset += (f'<details class="ol-aiemmat"><summary>Aiemmilla kausilla '
-                       f'laskutetut ({len(aiemmat) - 1})</summary>'
+        kirjaukset += (f'<details class="ol-aiemmat"><summary>Aiempien kausien '
+                       f'kirjaukset ({len(aiemmat) - 1})</summary>'
                        + "".join(aiemmat) + "</table></details>")
     osallistujaruudut = "".join(
         f'<label><input type="checkbox" class="ol-osall" value="{e(nm)}" checked> '
@@ -8059,7 +8069,7 @@ document.addEventListener('click',function(ev){
     if(!SERVER){alert('Muokkaus vaatii selaa-tilan.');return;}
     if(!confirm('Poistetaanko kirjaus?')){return;}
     fetch('api/olympos',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({kirjaus_poista:parseInt(od.getAttribute('data-i'),10)})})
+      body:JSON.stringify({kirjaus_poista:od.getAttribute('data-kid')})})
       .then(function(r){return r.json();}).then(function(v){
         if(!v.ok){alert(v.virhe||'virhe');return;}
         paivitaSivu('yhteistalous','kirjaus poistettu \u2713');});
@@ -11737,10 +11747,9 @@ def cmd_selaa(args):
                         lista = oly.setdefault("kirjaukset", [])
                         korvaa = siisti(str(pyynto.get("kirjaus_korvaa", "")))
                         if korvaa:
-                            # Laskutettua kirjausta ei muuteta: sen tunniste
-                            # vaihtuisi ja sama kulu tulisi uudelle laskulle.
-                            if any(korvaa in (kk.get("rivit") or [])
-                                   for kk in _oly_kaudet(oly)):
+                            # Muutetun kirjauksen tunniste vaihtuisi, ja sama
+                            # kulu tulisi uudelle laskulle toiseen kertaan.
+                            if oly_on_laskutettu(oly, korvaa):
                                 return self._json({"ok": False, "virhe":
                                                    "kirjaus on jo laskutettu"})
                             i = next((i for i, x in enumerate(lista)
@@ -11784,9 +11793,21 @@ def cmd_selaa(args):
                         oly["poissuljetut"] = [x for x in oly.get("poissuljetut", [])
                                                if str(x) != rid]
                     if "kirjaus_poista" in pyynto:
-                        i = int(pyynto["kirjaus_poista"])
-                        if 0 <= i < len(oly.get("kirjaukset", [])):
-                            oly["kirjaukset"].pop(i)
+                        # Tunnisteella eikä järjestysnumerolla: toisessa
+                        # välilehdessä tehty muutos siirtäisi numerot, ja
+                        # poisto osuisi väärään kirjaukseen.
+                        kid = siisti(str(pyynto["kirjaus_poista"]))
+                        if oly_on_laskutettu(oly, kid):
+                            return self._json({"ok": False, "virhe":
+                                               "kirjaus on jo laskutettu — peru ensin "
+                                               "kauden sulkeminen, jos se on väärin"})
+                        lista = oly.get("kirjaukset", [])
+                        i = next((i for i, x in enumerate(lista)
+                                  if _kirjaus_id(x) == kid), None)
+                        if i is None:
+                            return self._json({"ok": False, "virhe":
+                                               "kirjausta ei löydy — lataa sivu uudelleen"})
+                        lista.pop(i)
                     for kentta in ("viikkojako", "palautustarkenteet"):
                         if kentta in pyynto:
                             oly[kentta] = [siisti(str(x)).lower()
